@@ -22,7 +22,9 @@
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
-    "test:e2e": "vitest run --config ./vitest.config.e2e.ts"
+    "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
+    "tool:shift": "ts-node src/tools/shift-class.ts",
+    "tool:expire-package": "ts-node src/tools/expire-package.ts"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",

@@ -5,6 +5,7 @@ import { toVN } from '../common/date';
 import type { AuthUser } from '../common/decorators';
 import { QR_PREFIX, RULES } from '../common/rules';
 import { Booking } from '../entities/booking.entity';
+import { CheckIn } from '../entities/check-in.entity';
 import { BookingStatus, ClassStatus, MemberPackageStatus, Role, UserStatus, WaitlistStatus } from '../entities/enums';
 import { GymClass } from '../entities/gym-class.entity';
 import { MemberPackage } from '../entities/member-package.entity';
@@ -99,6 +100,12 @@ export class BookingsService {
       if (me.role === Role.MEMBER && Date.now() > cls.startTime.getTime() - RULES.cancelCutoffMinutes * 60_000) {
         throw this.rule('cancel_window_closed',
           `Chỉ được hủy trước giờ học ${RULES.cancelCutoffMinutes / 60} giờ, vui lòng liên hệ Quản lý`);
+      }
+            // Khóa dòng lượt đặt RỒI MỚI kiểm tra check-in (câu lệnh riêng nên thấy dữ liệu đã commit):
+      // tuần tự hóa với check-in đồng thời, không bao giờ hủy một lượt đã check-in
+      await m.findOne(Booking, { where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (await m.existsBy(CheckIn, { bookingId: id })) {
+        throw this.rule('already_checked_in', 'Lượt đặt đã check-in, không thể hủy');
       }
 
       const r = await m.createQueryBuilder().update(Booking)
