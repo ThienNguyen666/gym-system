@@ -236,14 +236,15 @@ Check 'thanh toán 123456 làm doanh thu tăng đúng 123456' ([decimal](Dash $t
 Check 'hoàn tiền' (Call POST "/payments/$($pay.body.payment.id)/refund" $null $mt).status 200
 Check 'doanh thu về như cũ sau hoàn tiền' ([decimal](Dash $tD $tD).body.revenue) $before
 $dF = Inv $nowVN.AddDays(200)
+$baseline = (Dash $dF $dF).body # ngày này có thể còn lớp của lần chạy trước
 $F = 1..3 | ForEach-Object { NewMember $sess10.body.id }
 $cF = NewClassAt 'QA fill' (200 * 24 * 60) 4
 Check 'tạo lớp sức chứa 4 ở 200 ngày sau' $cF.status 201
 $F | ForEach-Object { Book $cF.body.id $_.token | Out-Null }
 $dd = Dash $dF $dF
-Check 'dashboard: đúng 1 lớp' $dd.body.classes.total 1
-Check 'dashboard: 3 trên 4 chỗ' (($dd.body.seats.booked -eq 3) -and ($dd.body.seats.capacity -eq 4)) $true
-Check 'tỷ lệ lấp đầy = 0.75' $dd.body.fillRate 0.75
+Check 'dashboard: thêm đúng 1 lớp' ($dd.body.classes.total - $baseline.classes.total) 1
+Check 'dashboard: thêm 3 chỗ đã đặt trên 4 chỗ' ((($dd.body.seats.booked - $baseline.seats.booked) -eq 3) -and (($dd.body.seats.capacity - $baseline.seats.capacity) -eq 4)) $true
+Check 'fillRate = booked / capacity' ([math]::Round($dd.body.fillRate, 6)) ([math]::Round($dd.body.seats.booked / $dd.body.seats.capacity, 6))
 Check 'chưa có lớp kết thúc: noShowRate = null' ($null -eq $dd.body.noShowRate) $true
 
 Write-Host ''
