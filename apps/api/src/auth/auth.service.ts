@@ -3,11 +3,13 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcryptjs';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { IsNull, Repository } from 'typeorm';
 import { UserStatus } from '../entities/enums';
 import { RefreshToken } from '../entities/refresh-token.entity';
 import { User } from '../entities/user.entity';
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 @Injectable()
 export class AuthService {
@@ -34,7 +36,7 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token không hợp lệ');
     }
     const row = await this.tokens.findOneBy({ id: payload.jti });
-    if (!row || row.revokedAt) {
+    if (!row || row.revokedAt || row.tokenHash !== sha256(refreshToken)) {
       if (row) await this.revokeAll(row.userId); // token cũ bị dùng lại => nghi bị lộ, thu hồi hết
       throw new UnauthorizedException('Refresh token không hợp lệ');
     }
@@ -78,7 +80,7 @@ export class AuthService {
       expiresIn: this.cfg.get('JWT_REFRESH_TTL', '7d') as any,
     });
     const { exp } = this.jwt.decode(refreshToken) as { exp: number };
-    await this.tokens.save({ id: jti, userId: user.id, expiresAt: new Date(exp * 1000), revokedAt: null });
+    await this.tokens.save({ id: jti, userId: user.id, tokenHash: sha256(refreshToken), expiresAt: new Date(exp * 1000), revokedAt: null });
     return {
       accessToken,
       refreshToken,

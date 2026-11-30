@@ -1,4 +1,4 @@
-$base = 'http://localhost:3000/api'
+﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
 
@@ -143,7 +143,8 @@ Check 'member điểm danh -> 403' (Call POST "/classes/$($cN1.body.id)/attendan
 Check 'bookingId thuộc lớp khác -> 404' (Call POST "/classes/$($cN1.body.id)/attendance" @{ bookingId = $bY.body.id } $tt).status 404
 Check 'lớp không tồn tại -> 404' (Call POST "/classes/$none/attendance" @{ bookingId = $bC.body.id } $tt).status 404
 Check 'bookingId sai định dạng -> 400' (Call POST "/classes/$($cN1.body.id)/attendance" @{ bookingId = 'abc' } $tt).status 400
-Check 'manager điểm danh C' (Call POST "/classes/$($cN1.body.id)/attendance" @{ bookingId = $bC.body.id } $mt).status 201
+Check 'manager điểm danh thủ công -> 403 (chỉ HLV)' (Call POST "/classes/$($cN1.body.id)/attendance" @{ bookingId = $bC.body.id } $mt).status 403
+Check 'HLV phụ trách điểm danh C' (Call POST "/classes/$($cN1.body.id)/attendance" @{ bookingId = $bC.body.id } $tt).status 201
 
 Write-Host '--- Hủy và check-in tương tác ---'
 $cc = Call DELETE "/bookings/$($bA.body.id)" $null $mt
@@ -163,7 +164,6 @@ $er = QrCI $bEarly.body.id $mt
 Check 'sớm hơn 30 phút -> 409' $er.status 409
 Check 'type = outside_checkin_window' $er.body.type 'outside_checkin_window'
 Check 'có opensAt và closesAt' (($null -ne $er.body.opensAt) -and ($null -ne $er.body.closesAt)) $true
-Check 'điểm danh thủ công cũng bị chặn' (Call POST "/classes/$($cEarly.body.id)/attendance" @{ bookingId = $bEarly.body.id } $mt).status 409
 $W2 = NewMember $monthly.id
 $cFar = NewClassAt 'QA far' 10080 10
 $bFar = Book $cFar.body.id $W2.token

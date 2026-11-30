@@ -1,9 +1,7 @@
 import { Module } from '@nestjs/common';
-import { CheckinService } from './checkin.service.js';
-import { CheckinController } from './checkin.controller.js';
+import { SchedulerModule } from '../scheduler/scheduler.module';
+import { CheckinController } from './checkin.controller';
+import { CheckinService } from './checkin.service';
 
-@Module({
-  controllers: [CheckinController],
-  providers: [CheckinService],
-})
+@Module({ imports: [SchedulerModule], controllers: [CheckinController], providers: [CheckinService] })
 export class CheckinModule {}

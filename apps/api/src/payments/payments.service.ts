@@ -2,7 +2,8 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import { DataSource } from 'typeorm';
 import { addDays, todayVN } from '../common/date';
 import type { AuthUser } from '../common/decorators';
-import { MemberPackageStatus, PackageType, PaymentStatus } from '../entities/enums';
+import { Booking } from '../entities/booking.entity';
+import { BookingStatus, MemberPackageStatus, PackageType, PaymentStatus } from '../entities/enums'; // thêm BookingStatus
 import { MemberPackage } from '../entities/member-package.entity';
 import { MemberProfile } from '../entities/member-profile.entity';
 import { Payment } from '../entities/payment.entity';
@@ -63,8 +64,13 @@ export class PaymentsService {
 
       const pay = await m.findOneByOrFail(Payment, { id });
       if (pay.status === PaymentStatus.REFUNDED) throw new ConflictException('Thanh toán đã được hoàn tiền');
-      const mp = await m.findOneByOrFail(MemberPackage, { id: pay.memberPackageId });
-      if (mp.pendingCount > 0) throw new ConflictException('Gói còn lượt đặt đang giữ chỗ, hãy hủy các lượt đặt trước');
+      
+      // khóa dòng gói TRƯỚC rồi mới kiểm tra lượt đặt: đặt lớp chạy song song hoặc xong hẳn, hoặc bị chặn vì gói không còn active
+      const mp = await m.findOne(MemberPackage, { where: { id: pay.memberPackageId }, lock: { mode: 'pessimistic_write' } });
+      if (!mp) throw new NotFoundException('Không tìm thấy gói đăng ký');
+      if (await m.existsBy(Booking, { memberPackageId: mp.id, status: BookingStatus.CONFIRMED })) {
+        throw new ConflictException('Gói còn lượt đặt đang giữ chỗ, hãy hủy các lượt đặt trước');
+      }
 
       await m.update(Payment, id, { status: PaymentStatus.REFUNDED });
       if (mp.status === MemberPackageStatus.ACTIVE || mp.status === MemberPackageStatus.PENDING) {

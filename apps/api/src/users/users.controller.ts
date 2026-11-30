@@ -19,9 +19,10 @@ class SetStatusDto { @IsEnum(UserStatus) status: UserStatus }
 export class UsersController {
   constructor(private svc: UsersService) {}
 
-  @Post('managers') createManager(@Body() d: CreateManagerDto) {
-    return this.svc.createManager(d.email, d.fullName, d.password);
+  @Post('managers') createManager(@Body() d: CreateManagerDto, @CurrentUser() me: AuthUser) {
+    return this.svc.createManager(d.email, d.fullName, d.password, me.id);
   }
+  
   @Get() list(
     @Query('role', new ParseEnumPipe(Role, { optional: true })) role?: Role,
     @Query('status', new ParseEnumPipe(UserStatus, { optional: true })) status?: UserStatus,

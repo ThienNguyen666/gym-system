@@ -143,7 +143,7 @@ Check 'promoted = true' $cn.body.promoted $true
 Check 'W2 (đứng đầu) được đôn thành lượt đặt' (Cnt (UpcomingOf $W2)) 1
 Check 'W1 chưa được đôn' (Cnt (UpcomingOf $W1)) 0
 Check 'lớp vẫn đầy (confirmedCount = 1)' (Call GET "/classes/$($c1.body.id)" $null $mt).body.confirmedCount 1
-Check 'W2 giữ 1 chỗ trong gói (pendingCount = 1)' (ActivePkg $W2.id).pendingCount 1
+Check 'W2 là gói tháng nên pendingCount = 0' (ActivePkg $W2.id).pendingCount 0
 Check 'A đã trả chỗ giữ (pendingCount = 0)' (ActivePkg $A.id).pendingCount 0
 Check 'W2 không còn trong hàng chờ' (Cnt (WaitingOf $W2)) 0
 Check 'W1 lên vị trí 1' @(WaitingOf $W1)[0].position 1
@@ -214,9 +214,10 @@ Check 'S2b: hàng chờ có đúng 6 người' (Cnt $lj) 6
 Check 'S2b: vị trí là 1..6, không trùng' @($lj | ForEach-Object { $_.position } | Sort-Object -Unique).Count 6
 
 Write-Host '--- S2: hủy + đôn người chờ ĐỒNG THỜI với đặt mới ---'
-$M  = 1..3 | ForEach-Object { NewMember $monthly.id }   # 3 người giữ chỗ
-$W  = 1..3 | ForEach-Object { NewMember $monthly.id }   # 3 người chờ
-$Nw = 1..4 | ForEach-Object { NewMember $monthly.id }   # 4 người đặt mới
+$sess10 = Call POST '/packages' @{ name = "QA 10 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
+$M  = 1..3 | ForEach-Object { NewMember $sess10.id }   # 3 người giữ chỗ
+$W  = 1..3 | ForEach-Object { NewMember $sess10.id }   # 3 người chờ
+$Nw = 1..4 | ForEach-Object { NewMember $sess10.id }   # 4 người đặt mới
 $cS2 = NewClass 'QA S2' (VNIso $d 17) (VNIso $d 18) 3
 $mb = $M | ForEach-Object { Book $cS2.body.id $_.token }
 Check 'S2: 3 người giữ chỗ lấp đầy lớp' (CountCode ($mb | ForEach-Object { [string]$_.status }) '201') 3

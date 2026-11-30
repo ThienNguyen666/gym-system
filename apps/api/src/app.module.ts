@@ -19,6 +19,7 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { PackagesModule } from './packages/packages.module';
 import { PaymentsModule } from './payments/payments.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
+import { SettingsModule } from './settings/settings.module';
 import { TrainersModule } from './trainers/trainers.module';
 import { UsersModule } from './users/users.module';
 import { WaitlistModule } from './waitlist/waitlist.module';
@@ -36,7 +37,7 @@ import { WaitlistModule } from './waitlist/waitlist.module';
     }),
     CommonModule, AuthModule, UsersModule, MembersModule, TrainersModule, PackagesModule,
     ClassesModule, BookingsModule, WaitlistModule, CheckinModule, PaymentsModule, NoshowModule,
-    ChatbotModule, DashboardModule, AuditModule, NotificationsModule, SchedulerModule,
+    ChatbotModule, DashboardModule, AuditModule, NotificationsModule, SchedulerModule, SettingsModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: JwtAuthGuard }, // 1. phải đăng nhập (trừ @Public)

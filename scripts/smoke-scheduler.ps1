@@ -1,4 +1,4 @@
-$base = 'http://localhost:3000/api'
+﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
 
@@ -128,7 +128,7 @@ Check 'roster có checkedInAt của P' ($null -ne (RosterRow $cE.body.id $P.id).
 Check 'Q không có checkedInAt' ($null -eq (RosterRow $cE.body.id $Q.id).checkedInAt) $true
 Check 'E (đã hủy) không xuất hiện trong roster' ($null -eq (RosterRow $cE.body.id $E.id)) $true
 Check 'lớp chuyển completed' (Call GET "/classes/$($cE.body.id)" $null $mt).body.status 'completed'
-Check 'confirmedCount giữ nguyên = 4 lượt chiếm chỗ' (Call GET "/classes/$($cE.body.id)" $null $mt).body.confirmedCount 4
+Check 'lớp kết thúc: confirmedCount về 0 (I1)' (Call GET "/classes/$($cE.body.id)" $null $mt).body.confirmedCount 0
 Check 'T (no-show) không bị trừ buổi (còn 3)' (Pkg $T.id).sessionsRemaining 3
 Check 'T: chỗ giữ đã giải phóng (pendingCount = 0)' (Pkg $T.id).pendingCount 0
 Check 'S (đã check-in) còn 2 buổi' (Pkg $S.id).sessionsRemaining 2
@@ -175,6 +175,8 @@ $bX = Book $cX.body.id $M2.token
 Check 'M2 đặt lớp bằng gói 1 buổi' $bX.status 201
 Check 'check-in' (QrCI $bX.body.id $mt).status 201
 Check 'gói 1 buổi còn 0 buổi' (@(PkgsOf $M2.id | Where-Object { $_.package.type -eq 'sessions' })[0].sessionsRemaining) 0
+$ps = PkgsOf $M2.id
+Check 'UC-25 trigger 2: ngay sau check-in, gói 1 buổi đã expired và gói tháng đã active (chưa cần scheduler)' ((@($ps | Where-Object { $_.package.type -eq 'sessions' })[0].status -eq 'expired') -and (@($ps | Where-Object { $_.package.type -eq 'duration' })[0].status -eq 'active')) $true
 Check 'chạy scheduler' (RunSched $at).status 200
 $ps = PkgsOf $M2.id
 Check 'gói 1 buổi -> expired' (@($ps | Where-Object { $_.package.type -eq 'sessions' })[0].status) 'expired'

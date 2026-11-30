@@ -24,7 +24,7 @@ Trọng tâm kỹ thuật: đặt lớp đồng thời an toàn (bất biến I1
 | Members, Packages, Payments | ✅ bước 2 |
 | Trainers, Classes (xung đột lịch) | ✅ |
 | Bookings + Waitlist (chống đặt vượt sức chứa) | ✅ |
-| Check-in QR, điểm danh thủ công, scheduler | ⬜ |
+| Check-in QR, điểm danh thủ công, scheduler | ✅ |
 | Dashboard | ⬜ |
 | Dự đoán no-show (luật + logistic regression) | ⬜ |
 | Giao diện web | ⬜ (hiện là trang mẫu Vite) |
@@ -113,7 +113,7 @@ Kiểm tra: http://localhost:8000/health trả `{"ok": true}`.
 | `npm run db:reset` / `db:reset:wsl` | **Xóa sạch DB** rồi bật lại (sau đó chạy `migrate` và `seed`) |
 | `npm run migrate` | Chạy migration |
 | `npm run seed` | Nạp dữ liệu mẫu (bỏ qua nếu DB đã có dữ liệu) |
-| `npm run smoke` | Test tự động auth + RBAC |
+| `npm run smoke:auth` | Test tự động auth + RBAC |
 | `npm run smoke:members` | Test tự động Members, Packages, Payments |
 | `npm run smoke:classes` | Test tự động Trainers, Classes (xung đột lịch) |
 | `npm run smoke:bookings` | Test tự động Bookings |

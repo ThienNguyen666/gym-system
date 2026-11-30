@@ -19,3 +19,9 @@ export function toVN(d: Date) {
     time: `${pad(v.getUTCHours())}:${pad(v.getUTCMinutes())}:00`,
   };
 }
+
+/** 'YYYY-MM-DD HH:mm' theo giờ Việt Nam, dùng trong nội dung thông báo */
+export function fmtVN(d: Date) {
+  const v = toVN(d);
+  return `${v.date} ${v.time.slice(0, 5)}`;
+}

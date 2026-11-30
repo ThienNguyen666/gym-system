@@ -99,7 +99,7 @@ $full = Book $c1.body.id $B.token
 Check 'lớp đầy -> 409' $full.status 409
 Check 'type = class_full' $full.body.type 'class_full'
 Check 'lớp có confirmedCount = 1' (Call GET "/classes/$($c1.body.id)" $null $mt).body.confirmedCount 1
-Check 'gói của A giữ 1 chỗ (pendingCount = 1)' (ActivePkg $A.id).pendingCount 1
+Check 'gói tháng không đếm chỗ giữ (pendingCount = 0)' (ActivePkg $A.id).pendingCount 0
 
 Write-Host '--- Mã QR ---'
 $qr = Call GET "/bookings/$($b1.body.id)/qr" $null $A.token
@@ -225,7 +225,7 @@ Check 'S4: đúng 1 lượt thành công (201)' (CountCode $codes '201') 1
 Check 'S4: 5 lượt bị chặn (409)' (CountCode $codes '409') 5
 Check 'S4: không có lỗi 5xx' @($codes | Where-Object { $_ -like '5*' }).Count 0
 Check 'S4: confirmedCount = 1' (Call GET "/classes/$($c4.body.id)" $null $mt).body.confirmedCount 1
-Check 'S4: pendingCount = 1 (các lần thất bại đã rollback)' (ActivePkg $M4.id).pendingCount 1
+Check 'S4: gói tháng pendingCount = 0' (ActivePkg $M4.id).pendingCount 0
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }

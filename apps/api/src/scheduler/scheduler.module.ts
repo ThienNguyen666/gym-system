@@ -1,4 +1,11 @@
 import { Module } from '@nestjs/common';
-
-@Module({})
+import { ScheduleModule } from '@nestjs/schedule';
+import { SchedulerController } from './scheduler.controller';
+import { SchedulerService } from './scheduler.service';
+@Module({
+  imports: [ScheduleModule.forRoot()],
+  controllers: [SchedulerController],
+  providers: [SchedulerService],
+  exports: [SchedulerService],
+})
 export class SchedulerModule {}

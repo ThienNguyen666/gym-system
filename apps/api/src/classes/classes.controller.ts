@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '../common/decorators';
 import { CurrentUser, Roles } from '../common/decorators';
@@ -30,4 +30,7 @@ export class ClassesController {
 
   @Roles(Role.MANAGER, Role.TRAINER) @Get(':id/roster')
   roster(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() me: AuthUser) { return this.svc.roster(id, me); }
+
+  @Roles(Role.MANAGER) @Post(':id/cancel') @HttpCode(200)
+  cancel(@Param('id', ParseUUIDPipe) id: string) { return this.svc.cancel(id); }
 }

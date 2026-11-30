@@ -8,3 +8,4 @@ export enum WaitlistStatus { WAITING = 'waiting', PROMOTED = 'promoted', EXPIRED
 export enum CheckInMethod { QR = 'qr', MANUAL = 'manual' }
 export enum PaymentMethod { CASH = 'cash', TRANSFER = 'transfer' }
 export enum PaymentStatus { PAID = 'paid', REFUNDED = 'refunded' }
+export enum NotificationType { PROMOTED = 'promoted', CLASS_CANCELLED = 'class_cancelled', CLASS_RESCHEDULED = 'class_rescheduled', PACKAGE_EXPIRING = 'package_expiring', CLASS_REMINDER = 'class_reminder'} // FR-39, làm ở bước dự đoán no-show

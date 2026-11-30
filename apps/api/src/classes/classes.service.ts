@@ -1,14 +1,18 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager, In } from 'typeorm';
-import { toVN } from '../common/date';
+import { fmtVN, toVN } from '../common/date';
 import type { AuthUser } from '../common/decorators';
+import { ruleError } from '../common/errors';
+import { releasePackageHold } from '../common/holds';
 import { Booking } from '../entities/booking.entity';
 import { CheckIn } from '../entities/check-in.entity';
-import { BookingStatus, ClassStatus, Role, UserStatus } from '../entities/enums';
+import { BookingStatus, ClassStatus, NotificationType, Role, UserStatus, WaitlistStatus } from '../entities/enums';
 import { GymClass } from '../entities/gym-class.entity';
 import { TrainerAvailability } from '../entities/trainer-availability.entity';
 import { TrainerProfile } from '../entities/trainer-profile.entity';
 import { User } from '../entities/user.entity';
+import { WaitlistEntry } from '../entities/waitlist-entry.entity';
+import { notify } from '../notifications/notify';
 import { CreateClassDto, ListClassesQuery, UpdateClassDto } from './classes.dto';
 
 @Injectable()
@@ -65,9 +69,54 @@ export class ClassesService {
       if (trainerId && (trainerId !== c.trainerId || d.startTime || d.endTime)) {
         await this.assertTrainerFree(m, trainerId, start, end, id);
       }
-      // TODO (bước hủy/đổi lịch, BR10): đổi giờ hoặc HLV khi đã có lượt đặt thì phải thông báo hội viên
-      await m.update(GymClass, id, { title: d.title?.trim() ?? c.title, startTime: start, endTime: end, capacity, trainerId });
+      const title = d.title?.trim() ?? c.title;
+      await m.update(GymClass, id, { title, startTime: start, endTime: end, capacity, trainerId });
+
+      // BR10: đổi giờ hoặc HLV thì thông báo các hội viên đã đặt (họ được hủy mà không bị giới hạn bởi hạn hủy BR4)
+      const changed = start.getTime() !== c.startTime.getTime() || end.getTime() !== c.endTime.getTime() || trainerId !== c.trainerId;
+      if (changed) {
+        const bookings = await m.find(Booking, { where: { classId: id, status: BookingStatus.CONFIRMED } });
+        for (const b of bookings) {
+          await notify(m, {
+            userId: b.memberId, type: NotificationType.CLASS_RESCHEDULED, bookingId: b.id,
+            title: 'Lớp học đã thay đổi',
+            message: `Lớp "${title}" đã thay đổi lịch hoặc huấn luyện viên (giờ học: ${fmtVN(start)}). Bạn có thể hủy lượt đặt mà không bị giới hạn bởi hạn hủy.`,
+          });
+        }
+      }
       return this.getView(m, id);
+    });
+  }
+
+  /**
+   * UC-33 (BR10): hủy lớp. Thứ tự khóa: lớp -> các lượt đặt -> gói.
+   * Mọi lượt đặt chuyển sang hủy, hàng chờ hết hiệu lực, chỗ giữ trong gói được giải phóng, hội viên được thông báo.
+   */
+  cancel(id: string) {
+    return this.ds.transaction(async (m) => {
+      const c = await m.findOne(GymClass, { where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!c) throw new NotFoundException('Không tìm thấy lớp');
+      if (c.status !== ClassStatus.SCHEDULED) throw new ConflictException('Lớp đã bị hủy hoặc đã hoàn thành');
+      if (c.startTime.getTime() <= Date.now()) throw new ConflictException('Lớp đã bắt đầu, không thể hủy');
+
+      const bookings = await m.find(Booking, {
+        where: { classId: id, status: BookingStatus.CONFIRMED }, lock: { mode: 'pessimistic_write' },
+      });
+      if (bookings.length && await m.existsBy(CheckIn, { bookingId: In(bookings.map((b) => b.id)) })) {
+        throw ruleError('class_has_checkins', 'Lớp đã có hội viên check-in, không thể hủy');
+      }
+      for (const b of bookings) {
+        await m.update(Booking, b.id, { status: BookingStatus.CANCELLED, cancelledAt: new Date() });
+        if (b.memberPackageId) await releasePackageHold(m, b.memberPackageId, 'hủy lớp'); // BR3: không trừ buổi
+        await notify(m, {
+          userId: b.memberId, type: NotificationType.CLASS_CANCELLED, bookingId: b.id,
+          title: 'Lớp học đã bị hủy',
+          message: `Lớp "${c.title}" lúc ${fmtVN(c.startTime)} đã bị hủy. Buổi tập của bạn không bị trừ.`,
+        });
+      }
+      const wl = await m.update(WaitlistEntry, { classId: id, status: WaitlistStatus.WAITING }, { status: WaitlistStatus.EXPIRED });
+      await m.update(GymClass, id, { status: ClassStatus.CANCELLED, confirmedCount: 0 }); // (I1)
+      return { id, status: ClassStatus.CANCELLED, bookingsCancelled: bookings.length, waitlistExpired: wl.affected ?? 0 };
     });
   }
 

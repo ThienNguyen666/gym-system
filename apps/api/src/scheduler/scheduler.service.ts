@@ -2,21 +2,28 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource, EntityManager, In } from 'typeorm';
 import { addDays, todayVN } from '../common/date';
-import { RULES } from '../common/rules';
+import { releasePackageHold } from '../common/holds';
 import { Booking } from '../entities/booking.entity';
 import { CheckIn } from '../entities/check-in.entity';
-import { BookingStatus, ClassStatus, MemberPackageStatus, PackageType, PaymentStatus, WaitlistStatus } from '../entities/enums';
+import {
+  BookingStatus, ClassStatus, MemberPackageStatus, NotificationType, PackageType, PaymentStatus, WaitlistStatus,
+} from '../entities/enums';
 import { GymClass } from '../entities/gym-class.entity';
 import { MemberPackage } from '../entities/member-package.entity';
 import { MemberProfile } from '../entities/member-profile.entity';
 import { WaitlistEntry } from '../entities/waitlist-entry.entity';
+import { notify } from '../notifications/notify';
+import { SettingsService } from '../settings/settings.service';
+
+const EXPIRING_DAYS = 3;     // FR-31: nhắc khi gói thời hạn còn <= 3 ngày
+const EXPIRING_SESSIONS = 1; // FR-31: nhắc khi gói số buổi còn <= 1 buổi
 
 @Injectable()
 export class SchedulerService {
   private readonly log = new Logger(SchedulerService.name);
   private chain: Promise<unknown> = Promise.resolve(); // xếp hàng các lượt chạy, không chạy chồng nhau
 
-  constructor(private ds: DataSource) {}
+  constructor(private ds: DataSource, private settings: SettingsService) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
   async tick() {
@@ -30,8 +37,14 @@ export class SchedulerService {
     return p;
   }
 
+  /** UC-25: hết hiệu lực + kích hoạt gói xếp hàng cho MỘT hội viên (cũng được gọi ngay sau check-in làm hết buổi) */
+  refreshMemberPackages(memberId: string) { return this.refreshMember(memberId, todayVN()); }
+
   private async runOnce() {
-    const out = { waitlistsExpired: 0, classesProcessed: 0, completed: 0, noShow: 0, packagesExpired: 0, packagesActivated: 0, errors: 0 };
+    const out = {
+      waitlistsExpired: 0, classesProcessed: 0, completed: 0, noShow: 0,
+      packagesExpired: 0, packagesActivated: 0, notified: 0, errors: 0,
+    };
     try { out.waitlistsExpired = await this.closeWaitlists(); }
     catch (e: any) { out.errors++; this.log.error(`closeWaitlists: ${e?.message}`); }
 
@@ -44,6 +57,9 @@ export class SchedulerService {
       const r = await this.refreshPackages();
       out.packagesExpired = r.expired; out.packagesActivated = r.activated; out.errors += r.errors;
     } catch (e: any) { out.errors++; this.log.error(`refreshPackages: ${e?.message}`); }
+
+    try { out.notified = await this.notifyExpiringPackages(); }
+    catch (e: any) { out.errors++; this.log.error(`notifyExpiringPackages: ${e?.message}`); }
     return out;
   }
 
@@ -59,11 +75,12 @@ export class SchedulerService {
   // ---------- UC-26 / FR-25 / BR7: kết quả tham dự của lớp đã kết thúc ----------
   private async processEndedClasses() {
     // Chỉ xử lý khi lớp đã kết thúc VÀ cửa sổ check-in đã đóng (lớp rất ngắn không bị chốt sớm)
+    const closeMin = await this.settings.getNumber('checkin_close_after_min');
     const rows: { id: string }[] = await this.ds.query(
       `SELECT id FROM "GymClasses"
        WHERE status = 'scheduled' AND end_time <= NOW()
          AND start_time + make_interval(mins => $1::int) <= NOW()
-       ORDER BY end_time LIMIT 100`, [RULES.checkinCloseAfterMin]);
+       ORDER BY end_time LIMIT 100`, [closeMin]);
     const total = { classes: 0, completed: 0, noShow: 0, errors: 0 };
     for (const { id } of rows) {
       try {
@@ -93,20 +110,14 @@ export class SchedulerService {
           completed++;
         } else {
           await m.update(Booking, b.id, { status: BookingStatus.NO_SHOW });
-          if (b.memberPackageId) await this.releaseHold(m, b.memberPackageId); // BR3: no-show không trừ buổi
+          if (b.memberPackageId) await releasePackageHold(m, b.memberPackageId, 'no-show'); // BR3: no-show không trừ buổi
           noShow++;
         }
       }
-      await m.update(GymClass, classId, { status: ClassStatus.COMPLETED });
+      // (I1): lớp đã kết thúc thì không còn lượt confirmed nào => confirmed_count về 0
+      await m.update(GymClass, classId, { status: ClassStatus.COMPLETED, confirmedCount: 0 });
       return { completed, noShow };
     });
-  }
-
-  private async releaseHold(m: EntityManager, packageId: string) {
-    const r = await m.createQueryBuilder().update(MemberPackage)
-      .set({ pendingCount: () => 'pending_count - 1' })
-      .where('id = :id AND pending_count > 0', { id: packageId }).execute();
-    if (!r.affected) throw new Error('Bất biến (I2) bị phá: pending_count đã bằng 0 khi giải phóng chỗ (no-show)');
   }
 
   // ---------- UC-25 / FR-11 / BR1: hết hiệu lực + kích hoạt gói xếp hàng ----------
@@ -132,7 +143,7 @@ export class SchedulerService {
 
   /** Khóa hồ sơ hội viên TRƯỚC (cùng thứ tự với thanh toán/hoàn tiền): hai gói không bao giờ cùng active */
   private refreshMember(memberId: string, today: string) {
-    return this.ds.transaction(async (m) => {
+    return this.ds.transaction(async (m: EntityManager) => {
       await m.findOne(MemberProfile, { where: { userId: memberId }, lock: { mode: 'pessimistic_write' } });
 
       const exp = await m.createQueryBuilder().update(MemberPackage)
@@ -157,5 +168,29 @@ export class SchedulerService {
       }
       return { expired: exp.affected ?? 0, activated };
     });
+  }
+
+  // ---------- FR-31: gói sắp hết hạn (mỗi gói nhắc 1 lần) ----------
+  private async notifyExpiringPackages() {
+    const today = todayVN();
+    const rows: { member_id: string; end_date: string | null; sessions_remaining: number | null }[] = await this.ds.query(
+      `SELECT mp.member_id, mp.end_date::text AS end_date, mp.sessions_remaining
+       FROM "MemberPackages" mp
+       WHERE mp.status = 'active'
+         AND ((mp.end_date IS NOT NULL AND mp.end_date BETWEEN $1::date AND $2::date)
+           OR (mp.sessions_remaining IS NOT NULL AND mp.sessions_remaining BETWEEN 1 AND $3::int))
+         AND NOT EXISTS (SELECT 1 FROM "Notifications" n
+                         WHERE n.user_id = mp.member_id AND n.type = 'package_expiring'
+                           AND n.created_at >= mp.start_date::timestamptz)`,
+      [today, addDays(today, EXPIRING_DAYS), EXPIRING_SESSIONS]);
+    for (const r of rows) {
+      await notify(this.ds.manager, {
+        userId: r.member_id, type: NotificationType.PACKAGE_EXPIRING, title: 'Gói tập sắp hết hạn',
+        message: r.end_date
+          ? `Gói tập của bạn sẽ hết hạn vào ngày ${r.end_date}.`
+          : `Gói tập của bạn chỉ còn ${r.sessions_remaining} buổi.`,
+      });
+    }
+    return rows.length;
   }
 }
