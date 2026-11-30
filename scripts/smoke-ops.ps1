@@ -48,7 +48,7 @@ function NewMember($pkgId) {
   return $res
 }
 function Pkg($memberId) {
-  (@((Call GET "/members/$memberId/packages" $null $script:mt).body) | Where-Object { $_.status -eq 'active' })[0]
+  @(@((Call GET "/members/$memberId/packages" $null $script:mt).body) | Where-Object { $_.status -eq 'active' })[0]
 }
 
 function ExpirePkg($memberId, $days = $null) {
@@ -236,7 +236,7 @@ Check 'thanh toán 123456 làm doanh thu tăng đúng 123456' ([decimal](Dash $t
 Check 'hoàn tiền' (Call POST "/payments/$($pay.body.payment.id)/refund" $null $mt).status 200
 Check 'doanh thu về như cũ sau hoàn tiền' ([decimal](Dash $tD $tD).body.revenue) $before
 $dF = Inv $nowVN.AddDays(200)
-$F = 1..3 | ForEach-Object { NewMember $sess10.id }
+$F = 1..3 | ForEach-Object { NewMember $sess10.body.id }
 $cF = NewClassAt 'QA fill' (200 * 24 * 60) 4
 Check 'tạo lớp sức chứa 4 ở 200 ngày sau' $cF.status 201
 $F | ForEach-Object { Book $cF.body.id $_.token | Out-Null }

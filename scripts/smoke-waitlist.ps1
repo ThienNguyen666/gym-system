@@ -215,9 +215,9 @@ Check 'S2b: vị trí là 1..6, không trùng' @($lj | ForEach-Object { $_.posit
 
 Write-Host '--- S2: hủy + đôn người chờ ĐỒNG THỜI với đặt mới ---'
 $sess10 = Call POST '/packages' @{ name = "QA 10 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
-$M  = 1..3 | ForEach-Object { NewMember $sess10.id }   # 3 người giữ chỗ
-$W  = 1..3 | ForEach-Object { NewMember $sess10.id }   # 3 người chờ
-$Nw = 1..4 | ForEach-Object { NewMember $sess10.id }   # 4 người đặt mới
+$M  = 1..3 | ForEach-Object { NewMember $sess10.body.id }   # 3 người giữ chỗ
+$W  = 1..3 | ForEach-Object { NewMember $sess10.body.id }   # 3 người chờ
+$Nw = 1..4 | ForEach-Object { NewMember $sess10.body.id }   # 4 người đặt mới
 $cS2 = NewClass 'QA S2' (VNIso $d 17) (VNIso $d 18) 3
 $mb = $M | ForEach-Object { Book $cS2.body.id $_.token }
 Check 'S2: 3 người giữ chỗ lấp đầy lớp' (CountCode ($mb | ForEach-Object { [string]$_.status }) '201') 3

@@ -15,6 +15,7 @@
     "migrate": "npm --prefix apps/api run migration:run",
     "seed": "npm --prefix apps/api run seed",
 
+    "smoke": "npm run smoke:auth && npm run smoke:members && npm run smoke:classes && npm run smoke:bookings && npm run smoke:waitlist && npm run smoke:checkin && npm run smoke:scheduler && npm run smoke:ops",
     "smoke:auth": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-auth.ps1",
     "smoke:members": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-members.ps1",
     "smoke:classes": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-classes.ps1",
