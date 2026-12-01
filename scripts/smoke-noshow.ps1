@@ -39,7 +39,7 @@ function GivePackage($memberId, $pkgId) {
   return $p.body.payment.id
 }
 function NewMember($pkgId) {
-  $email = "qn$(Get-Random)@gym.local"
+  $email = "qn$([guid]::NewGuid().ToString('N'))@gym.local"
   $m = Call POST '/members' @{ email = $email; fullName = 'QA Risk'; password = $pass } $script:mt
   $res = @{ id = $m.body.id }
   if ($pkgId) { GivePackage $m.body.id $pkgId | Out-Null }
@@ -72,7 +72,7 @@ Check 'đặt N = 24' (SetSetting 'reminder_hours_before' 24 $at).status 200
 Check 'đặt hạn hủy = 120' (SetSetting 'cancel_cutoff_minutes' 120 $at).status 200
 
 Write-Host '--- Chuẩn bị: HLV, lớp xa 7 ngày, 2 hội viên ---'
-$temail = "qr$(Get-Random)@gym.local"
+$temail = "qr$([guid]::NewGuid().ToString('N'))@gym.local"
 $nt = Call POST '/trainers' @{ email = $temail; fullName = 'QA Trainer'; password = $pass; specialization = 'Yoga' } $mt
 $tid = $nt.body.id
 $tt = (Login $temail).body.accessToken

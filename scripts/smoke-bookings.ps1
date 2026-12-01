@@ -1,6 +1,7 @@
 ﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
 
 function Call($method, $path, $body = $null, $token = $null) {
   $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
@@ -32,7 +33,7 @@ function NewClass($title, $start, $end, $cap) {
 }
 function Book($classId, $token) { Call POST "/classes/$classId/bookings" $null $token }
 function NewMember($pkgId) {
-  $email = "qb$(Get-Random)@gym.local"
+  $email = "qb$([guid]::NewGuid().ToString('N'))@gym.local"
   $m = Call POST '/members' @{ email = $email; fullName = 'QA Booker'; password = $pass } $script:mt
   $res = @{ id = $m.body.id; payId = $null }
   if ($pkgId) {
@@ -48,21 +49,10 @@ function ActivePkg($memberId) {
 }
 # Bắn song song N yêu cầu đặt lớp, cùng giờ xuất phát; trả về mảng mã HTTP
 function ParallelBook($pairs) {
-  $startAt = [DateTime]::UtcNow.AddSeconds(3 + 0.7 * @($pairs).Count).Ticks
-  $jobs = foreach ($p in $pairs) {
-    Start-Job -ArgumentList $p.classId, $p.token, $startAt -ScriptBlock {
-      param($cid, $tok, $ticks)
-      $go = New-Object DateTime ($ticks, [DateTimeKind]::Utc)
-      while ([DateTime]::UtcNow -lt $go) { Start-Sleep -Milliseconds 2 }
-      try {
-        $r = Invoke-WebRequest -Method POST -Uri "http://localhost:3000/api/classes/$cid/bookings" -Headers @{ Authorization = "Bearer $tok" } -ContentType 'application/json' -UseBasicParsing
-        [string][int]$r.StatusCode
-      } catch { [string][int]$_.Exception.Response.StatusCode }
-    }
-  }
-  $codes = $jobs | Wait-Job | Receive-Job
-  $jobs | Remove-Job
-  return @($codes)
+  $requests = @($pairs | ForEach-Object {
+    @{ method = 'POST'; path = "/classes/$($_.classId)/bookings"; token = $_.token; body = $null }
+  })
+  return Invoke-ParallelHttp $requests
 }
 function CountCode($codes, $code) { @($codes | Where-Object { $_ -eq $code }).Count }
 
@@ -74,7 +64,7 @@ $d = (Get-Date).ToUniversalTime().AddHours(7).Date.AddDays(7)
 
 $pk = Call GET '/packages' $null $mt
 $monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationDays -eq 30 } | Select-Object -First 1
-$sess2 = Call POST '/packages' @{ name = "QA 2 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 2 } $mt
+$sess2 = Call POST '/packages' @{ name = "QA 2 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 2 } $mt
 
 Write-Host '--- Đặt lớp cơ bản ---'
 $A = NewMember $monthly.id; $B = NewMember $monthly.id; $N = NewMember $null
@@ -229,3 +219,4 @@ Check 'S4: gói tháng pendingCount = 0' (ActivePkg $M4.id).pendingCount 0
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

@@ -1,6 +1,7 @@
 ﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
 
 function Call($method, $path, $body = $null, $token = $null) {
   $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
@@ -40,7 +41,7 @@ function GivePackage($memberId, $pkgId) {
   return $p.body.payment.id
 }
 function NewMember($pkgId) {
-  $email = "qc$(Get-Random)@gym.local"
+  $email = "qc$([guid]::NewGuid().ToString('N'))@gym.local"
   $m = Call POST '/members' @{ email = $email; fullName = 'QA Booker'; password = $pass } $script:mt
   $res = @{ id = $m.body.id; payId = $null }
   if ($pkgId) { $res.payId = GivePackage $m.body.id $pkgId }
@@ -58,21 +59,7 @@ function ShiftClass($classId, $minutes) {
   return ($out -match 'SHIFTED 1')
 }
 function ParallelCall($reqs) {
-  $startAt = [DateTime]::UtcNow.AddSeconds(3 + 0.7 * @($reqs).Count).Ticks
-  $jobs = foreach ($q in $reqs) {
-    $bodyJson = $null; if ($q.body) { $bodyJson = ($q.body | ConvertTo-Json -Compress) }
-    Start-Job -ArgumentList $q.method, $q.path, $q.token, $startAt, $bodyJson -ScriptBlock {
-      param($method, $path, $tok, $ticks, $bodyJson)
-      $go = New-Object DateTime ($ticks, [DateTimeKind]::Utc)
-      while ([DateTime]::UtcNow -lt $go) { Start-Sleep -Milliseconds 2 }
-      $p = @{ Method = $method; Uri = "http://localhost:3000/api$path"; Headers = @{ Authorization = "Bearer $tok" }; ContentType = 'application/json'; UseBasicParsing = $true }
-      if ($bodyJson) { $p.Body = $bodyJson }
-      try { $r = Invoke-WebRequest @p; [string][int]$r.StatusCode } catch { [string][int]$_.Exception.Response.StatusCode }
-    }
-  }
-  $codes = $jobs | Wait-Job | Receive-Job
-  $jobs | Remove-Job
-  return @($codes)
+  Invoke-ParallelHttp $reqs
 }
 function CountCode($codes, $code) { @($codes | Where-Object { $_ -eq $code }).Count }
 
@@ -94,8 +81,8 @@ if ($nowVN.Hour -ge 22) { Write-Host 'Chạy script này trước 22:00 giờ VN
 
 $pk = Call GET '/packages' $null $mt
 $monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationDays -eq 30 } | Select-Object -First 1
-$sess3 = Call POST '/packages' @{ name = "QA 3 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 3 } $mt
-$sess1 = Call POST '/packages' @{ name = "QA 1 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 1 } $mt
+$sess3 = Call POST '/packages' @{ name = "QA 3 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 3 } $mt
+$sess1 = Call POST '/packages' @{ name = "QA 1 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 1 } $mt
 
 Write-Host '--- Quyền chạy scheduler ---'
 Check 'không token -> 401' (RunSched $null).status 401
@@ -228,3 +215,4 @@ Check 'lớp -> completed' (Call GET "/classes/$($cI.body.id)" $null $mt).body.s
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

@@ -40,7 +40,7 @@ function GivePackage($memberId, $pkgId) {
   return $p.body.payment.id
 }
 function NewMember($pkgId) {
-  $email = "qc$(Get-Random)@gym.local"
+  $email = "qc$([guid]::NewGuid().ToString('N'))@gym.local"
   $m = Call POST '/members' @{ email = $email; fullName = 'QA Booker'; password = $pass } $script:mt
   $res = @{ id = $m.body.id; payId = $null }
   if ($pkgId) { $res.payId = GivePackage $m.body.id $pkgId }
@@ -74,9 +74,9 @@ if ($nowVN.Hour -ge 22) { Write-Host 'Chạy script này trước 22:00 giờ VN
 
 $pk = Call GET '/packages' $null $mt
 $monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationDays -eq 30 } | Select-Object -First 1
-$sess3  = Call POST '/packages' @{ name = "QA 3 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 3 } $mt
-$sess1  = Call POST '/packages' @{ name = "QA 1 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 1 } $mt
-$sess10 = Call POST '/packages' @{ name = "QA 10 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
+$sess3  = Call POST '/packages' @{ name = "QA 3 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 3 } $mt
+$sess1  = Call POST '/packages' @{ name = "QA 1 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 1 } $mt
+$sess10 = Call POST '/packages' @{ name = "QA 10 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
 $U = NewMember $monthly.id
 
 Write-Host '--- Settings (FR-35) ---'
@@ -122,7 +122,7 @@ $v = @((Call GET '/settings' $null $at).body | Where-Object { $_.key -eq 'cancel
 Check 'đã khôi phục hạn hủy = 120' $v.value 120
 
 Write-Host '--- Audit (FR-04) ---'
-$me2 = "qm$(Get-Random)@gym.local"
+$me2 = "qm$([guid]::NewGuid().ToString('N'))@gym.local"
 $nm = Call POST '/users/managers' @{ email = $me2; fullName = 'QA Mgr'; password = $pass } $at
 Check 'admin tạo manager' $nm.status 201
 $nmId = $nm.body.id
@@ -249,3 +249,4 @@ Check 'chưa có lớp kết thúc: noShowRate = null' ($null -eq $dd.body.noSho
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

@@ -36,14 +36,18 @@ $trn = Login 'trainer1@gym.local'
 Check 'trainer gọi API admin -> 403' (Call GET '/users' $null $trn.body.accessToken).status 403
 $list = Call GET '/users' $null $admin.body.accessToken
 Check 'admin list users' $list.status 200
-Check 'seed có 13 user' @($list.body).Count 13
+Check 'danh sách có user' (@($list.body).Count -gt 0) $true
 Check 'danh sách không lộ passwordHash' ($null -eq @($list.body)[0].passwordHash) $true
-Check 'lọc ?role=member -> 8' @((Call GET '/users?role=member' $null $admin.body.accessToken).body).Count 8
-Check 'lọc ?role=trainer -> 3' @((Call GET '/users?role=trainer' $null $admin.body.accessToken).body).Count 3
+$memberEmails = @(1..8 | ForEach-Object { "member$_@gym.local" })
+$trainerEmails = @(1..3 | ForEach-Object { "trainer$_@gym.local" })
+$seedEmails = @('admin@gym.local', 'manager@gym.local') + $trainerEmails + $memberEmails
+Check 'đủ 13 tài khoản seed (không tính user do smoke tạo)' @($list.body | Where-Object { $seedEmails -contains $_.email }).Count 13
+Check 'lọc ?role=member trả đủ 8 member seed' @((Call GET '/users?role=member' $null $admin.body.accessToken).body | Where-Object { $memberEmails -contains $_.email }).Count 8
+Check 'lọc ?role=trainer trả đủ 3 trainer seed' @((Call GET '/users?role=trainer' $null $admin.body.accessToken).body | Where-Object { $trainerEmails -contains $_.email }).Count 3
 Check 'lọc ?role=xyz -> 400' (Call GET '/users?role=xyz' $null $admin.body.accessToken).status 400
 
 # --- Tạo Manager, trùng email ---
-$email = "qa$(Get-Random)@gym.local"
+$email = "qa$([guid]::NewGuid().ToString('N'))@gym.local"
 $new = Call POST '/users/managers' @{ email = $email; fullName = 'QA Manager'; password = 'Passw0rd!' } $admin.body.accessToken
 Check 'admin tạo manager' $new.status 201
 Check 'tạo trùng email -> 409' (Call POST '/users/managers' @{ email = $email; fullName = 'x'; password = 'Passw0rd!' } $admin.body.accessToken).status 409
@@ -84,3 +88,4 @@ Check 'mật khẩu mới login được' (Login $email 'NewPassw0rd!').status 2
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

@@ -1,6 +1,7 @@
 ﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
 
 function Call($method, $path, $body = $null, $token = $null) {
   $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
@@ -40,7 +41,7 @@ $d2 = $d.AddDays(1)
 $dow = [int]$d.DayOfWeek; $dow2 = [int]$d2.DayOfWeek
 
 Write-Host '--- Trainers ---'
-$temail = "qt$(Get-Random)@gym.local"
+$temail = "qt$([guid]::NewGuid().ToString('N'))@gym.local"
 $nt = Call POST '/trainers' @{ email = $temail; fullName = 'QA Trainer'; password = $pass; specialization = 'Yoga' } $mt
 Check 'manager tạo HLV' $nt.status 201
 $qid = $nt.body.id
@@ -159,19 +160,13 @@ Check 'roster: member -> 403' (Call GET "/classes/$($cA.body.id)/roster" $null $
 Write-Host '--- Phân công đồng thời (khóa theo HLV) ---'
 $cD = Call POST '/classes' @{ title = 'QA D'; startTime = (VNIso $d 11); endTime = (VNIso $d 12); capacity = 10 } $mt
 $cE = Call POST '/classes' @{ title = 'QA E'; startTime = (VNIso $d 11 30); endTime = (VNIso $d 12 30); capacity = 10 } $mt
-$jobs = foreach ($cid in @($cD.body.id, $cE.body.id)) {
-  Start-Job -ArgumentList $cid, $qid, $mt -ScriptBlock {
-    param($classId, $trainerId, $tok)
-    try {
-      $r = Invoke-WebRequest -Method PUT -Uri "http://localhost:3000/api/classes/$classId/trainer" -Headers @{ Authorization = "Bearer $tok" } -ContentType 'application/json' -Body (@{ trainerId = $trainerId } | ConvertTo-Json) -UseBasicParsing
-      [string][int]$r.StatusCode
-    } catch { [string][int]$_.Exception.Response.StatusCode }
-  }
-}
-$codes = $jobs | Wait-Job | Receive-Job
-$jobs | Remove-Job
+$codes = Invoke-ParallelHttp @(
+  @{ method = 'PUT'; path = "/classes/$($cD.body.id)/trainer"; token = $mt; body = @{ trainerId = $qid } },
+  @{ method = 'PUT'; path = "/classes/$($cE.body.id)/trainer"; token = $mt; body = @{ trainerId = $qid } }
+)
 Check 'đúng 1 phân công thành công (200)' @($codes | Where-Object { $_ -eq '200' }).Count 1
 Check 'phân công còn lại bị từ chối (409)' @($codes | Where-Object { $_ -eq '409' }).Count 1
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

@@ -170,17 +170,17 @@ Trên Linux/macOS, thay `.\\.venv\\Scripts\\python` bằng `.venv/bin/python`.
 
 ## Chạy smoke tests (Windows)
 
-Smoke tests gọi API đang chạy và tạo/cập nhật dữ liệu trong database. Dùng database phát triển có thể xóa được; **không chạy trên dữ liệu cần giữ**.
+Smoke tests gọi API đang chạy, tạo thêm dữ liệu QA và một số test sẽ đổi trạng thái fixture QA. Chỉ chạy trên database phát triển; **không chạy trên dữ liệu production hoặc dữ liệu cần giữ**.
 
-Để bắt đầu từ dữ liệu sạch:
+Với database mới, chỉ cần migrate và seed một lần:
 
 ```powershell
-npm run db:reset
+npm run db
 npm run migrate
 npm run seed
 ```
 
-> `db:reset` xóa Docker volume của database local. Mọi dữ liệu trong database đó sẽ mất.
+Sau đó chạy smoke tests bao nhiêu lần tùy ý mà không cần seed hoặc reset lại. Test dùng fixture riêng và email duy nhất cho dữ liệu mới; các kiểm tra tài khoản seed chỉ đối chiếu đúng các email seed, không đếm toàn bộ user QA tích lũy trong database. Lưu ý database sẽ giữ lại dữ liệu QA do các lần chạy tạo ra.
 
 Đảm bảo API đang chạy ở terminal khác, rồi mở terminal PowerShell mới tại thư mục gốc và chạy:
 
@@ -188,7 +188,7 @@ npm run seed
 npm run smoke
 ```
 
-Kết quả thành công kết thúc bằng `TẤT CẢ ĐẠT`. Các script được viết cho Windows PowerShell và có thể làm thay đổi dữ liệu; để chạy lại toàn bộ suite, reset database rồi migrate/seed lại như trên. Script `smoke:ops` bỏ qua test nếu giờ Việt Nam đã từ 22:00 trở đi.
+Kết quả thành công kết thúc bằng `TẤT CẢ ĐẠT`. Các script được viết cho Windows PowerShell; mỗi script trả mã lỗi khác 0 khi có assertion thất bại để `npm run smoke` dừng đúng tại test lỗi. `smoke:ops` và một số phần kiểm tra theo thời gian bỏ qua các trường hợp không thể chạy sau 22:00 giờ Việt Nam.
 
 Có thể chạy riêng từng nhóm:
 

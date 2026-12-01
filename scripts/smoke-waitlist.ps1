@@ -1,6 +1,7 @@
 ﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
 
 function Call($method, $path, $body = $null, $token = $null) {
   $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
@@ -40,7 +41,7 @@ function GivePackage($memberId, $pkgId) {
   return $p.body.payment.id
 }
 function NewMember($pkgId) {
-  $email = "qw$(Get-Random)@gym.local"
+  $email = "qw$([guid]::NewGuid().ToString('N'))@gym.local"
   $m = Call POST '/members' @{ email = $email; fullName = 'QA Waiter'; password = $pass } $script:mt
   $res = @{ id = $m.body.id; payId = $null }
   if ($pkgId) { $res.payId = GivePackage $m.body.id $pkgId }
@@ -54,21 +55,7 @@ function WaitingOf($m) { (Call GET "/members/$($m.id)/waitlist" $null $m.token).
 function UpcomingOf($m) { (Call GET "/members/$($m.id)/bookings?upcoming=true" $null $m.token).body.items }
 # Bắn song song nhiều yêu cầu (method, path, token), cùng giờ xuất phát; trả về mảng mã HTTP
 function ParallelCall($reqs) {
-  $startAt = [DateTime]::UtcNow.AddSeconds(3 + 0.7 * @($reqs).Count).Ticks
-  $jobs = foreach ($q in $reqs) {
-    Start-Job -ArgumentList $q.method, $q.path, $q.token, $startAt -ScriptBlock {
-      param($method, $path, $tok, $ticks)
-      $go = New-Object DateTime ($ticks, [DateTimeKind]::Utc)
-      while ([DateTime]::UtcNow -lt $go) { Start-Sleep -Milliseconds 2 }
-      try {
-        $r = Invoke-WebRequest -Method $method -Uri "http://localhost:3000/api$path" -Headers @{ Authorization = "Bearer $tok" } -ContentType 'application/json' -UseBasicParsing
-        [string][int]$r.StatusCode
-      } catch { [string][int]$_.Exception.Response.StatusCode }
-    }
-  }
-  $codes = $jobs | Wait-Job | Receive-Job
-  $jobs | Remove-Job
-  return @($codes)
+  Invoke-ParallelHttp $reqs
 }
 function CountCode($codes, $code) { @($codes | Where-Object { $_ -eq $code }).Count }
 
@@ -79,7 +66,7 @@ $d = (Get-Date).ToUniversalTime().AddHours(7).Date.AddDays(7)
 
 $pk = Call GET '/packages' $null $mt
 $monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationDays -eq 30 } | Select-Object -First 1
-$sess2 = Call POST '/packages' @{ name = "QA 2 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 2 } $mt
+$sess2 = Call POST '/packages' @{ name = "QA 2 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 2 } $mt
 
 Write-Host '--- Vào danh sách chờ ---'
 $A = NewMember $monthly.id; $W1 = NewMember $monthly.id; $W2 = NewMember $monthly.id; $N = NewMember $null
@@ -214,7 +201,7 @@ Check 'S2b: hàng chờ có đúng 6 người' (Cnt $lj) 6
 Check 'S2b: vị trí là 1..6, không trùng' @($lj | ForEach-Object { $_.position } | Sort-Object -Unique).Count 6
 
 Write-Host '--- S2: hủy + đôn người chờ ĐỒNG THỜI với đặt mới ---'
-$sess10 = Call POST '/packages' @{ name = "QA 10 buoi $(Get-Random)"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
+$sess10 = Call POST '/packages' @{ name = "QA 10 buoi $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 1000; totalSessions = 10 } $mt
 $M  = 1..3 | ForEach-Object { NewMember $sess10.body.id }   # 3 người giữ chỗ
 $W  = 1..3 | ForEach-Object { NewMember $sess10.body.id }   # 3 người chờ
 $Nw = 1..4 | ForEach-Object { NewMember $sess10.body.id }   # 4 người đặt mới
@@ -244,3 +231,4 @@ Check 'S2 (I2): 3 người được đôn mỗi người giữ đúng 1 chỗ (t
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }

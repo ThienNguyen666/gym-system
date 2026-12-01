@@ -1,6 +1,7 @@
 ﻿$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
+. (Join-Path $PSScriptRoot 'smoke-common.ps1')
 
 function Call($method, $path, $body = $null, $token = $null) {
   $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
@@ -37,7 +38,7 @@ Check 'member tạo gói -> 403' (Call POST '/packages' @{ name = 'x'; type = 'd
 Check 'gói thời hạn thiếu durationDays -> 400' (Call POST '/packages' @{ name = 'x'; type = 'duration'; price = 1000 } $mt).status 400
 Check 'gói số buổi thiếu totalSessions -> 400' (Call POST '/packages' @{ name = 'x'; type = 'sessions'; price = 1000 } $mt).status 400
 Check 'giá âm -> 400' (Call POST '/packages' @{ name = 'x'; type = 'duration'; price = -5; durationDays = 30 } $mt).status 400
-$np = Call POST '/packages' @{ name = "QA $(Get-Random)"; type = 'sessions'; price = 100000; totalSessions = 5 } $mt
+$np = Call POST '/packages' @{ name = "QA $([guid]::NewGuid().ToString('N'))"; type = 'sessions'; price = 100000; totalSessions = 5 } $mt
 Check 'tạo gói' $np.status 201
 Check 'ngừng bán gói' (Call PATCH "/packages/$($np.body.id)" @{ isActive = $false } $mt).status 200
 $ml = Call GET '/packages' $null $t1
@@ -48,7 +49,7 @@ $monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationD
 $ten     = @($pk.body) | Where-Object { $_.type -eq 'sessions' -and $_.totalSessions -eq 10 } | Select-Object -First 1
 
 Write-Host '--- Members ---'
-$email = "qa$(Get-Random)@gym.local"
+$email = "qa$([guid]::NewGuid().ToString('N'))@gym.local"
 $nm = Call POST '/members' @{ email = $email; fullName = 'QA Member'; password = $pass } $mt
 Check 'manager tạo hội viên' $nm.status 201
 $mid = $nm.body.id
@@ -115,24 +116,18 @@ $mpl2 = Call GET "/members/$mid/packages" $null $mt
 Check 'gói đã hoàn tiền -> cancelled' (@($mpl2.body) | Where-Object { $_.id -eq $mp1 }).status 'cancelled'
 
 Write-Host '--- Thanh toán đồng thời (khóa theo hội viên) ---'
-$cm = Call POST '/members' @{ email = "qa$(Get-Random)@gym.local"; fullName = 'QA Concurrent'; password = $pass } $mt
+$cm = Call POST '/members' @{ email = "qa$([guid]::NewGuid().ToString('N'))@gym.local"; fullName = 'QA Concurrent'; password = $pass } $mt
 $cid = $cm.body.id
 $ca = Call POST "/members/$cid/packages" @{ packageId = $monthly.id } $mt
 $cb = Call POST "/members/$cid/packages" @{ packageId = $ten.id } $mt
-$jobs = foreach ($x in @($ca.body.memberPackage.id, $cb.body.memberPackage.id)) {
-  Start-Job -ArgumentList $x, $mt -ScriptBlock {
-    param($mpId, $tok)
-    try {
-      $r = Invoke-WebRequest -Method POST -Uri 'http://localhost:3000/api/payments' -Headers @{ Authorization = "Bearer $tok" } -ContentType 'application/json' -Body (@{ memberPackageId = $mpId; amount = 100000; method = 'cash' } | ConvertTo-Json) -UseBasicParsing
-      [string][int]$r.StatusCode
-    } catch { [string][int]$_.Exception.Response.StatusCode }
-  }
-}
-$codes = $jobs | Wait-Job | Receive-Job
-$jobs | Remove-Job
+$codes = Invoke-ParallelHttp @(
+  @{ method = 'POST'; path = '/payments'; token = $mt; body = @{ memberPackageId = $ca.body.memberPackage.id; amount = 100000; method = 'cash' } },
+  @{ method = 'POST'; path = '/payments'; token = $mt; body = @{ memberPackageId = $cb.body.memberPackage.id; amount = 100000; method = 'cash' } }
+)
 Check 'cả 2 thanh toán song song đều 201 (không 500)' @($codes | Where-Object { $_ -eq '201' }).Count 2
 $cl = Call GET "/members/$cid/packages" $null $mt
 Check 'vẫn chỉ đúng 1 gói active' @(@($cl.body) | Where-Object { $_.status -eq 'active' }).Count 1
 
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
+if ($script:fail -ne 0) { exit 1 }
