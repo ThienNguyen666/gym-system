@@ -1,155 +1,263 @@
-# 🏋️ Gym System
+# Gym System
 
-Hệ thống quản lý và vận hành phòng gym có hỗ trợ cá nhân hóa cho hội viên.
-Đồ án chuyên ngành HK261, ĐH Bách Khoa TP.HCM (Khoa KH&KT Máy tính).
+> Nền tảng quản lý vận hành phòng gym: từ hội viên, gói tập và lịch lớp đến đặt chỗ, điểm danh, thông báo và dự đoán nguy cơ no-show.
 
-4 vai trò: **Quản trị viên · Quản lý · Huấn luyện viên · Hội viên**.
-Trọng tâm kỹ thuật: đặt lớp đồng thời an toàn (bất biến I1, I2) và dự đoán no-show theo từng lượt đặt.
+Đây là đồ án chuyên ngành HK261, Trường Đại học Bách khoa - ĐHQG TP.HCM, Khoa Khoa học và Kỹ thuật Máy tính.
 
-## Công nghệ
+## Trạng thái dự án
 
-| Thành phần | Công nghệ | Cổng |
+API NestJS và các luồng nghiệp vụ chính đã chạy với PostgreSQL. Dịch vụ AI FastAPI hiện tích hợp chấm điểm no-show bằng luật và tùy chọn mô hình logistic; khi AI không chạy, các luồng đặt/hủy lớp cốt lõi vẫn hoạt động. Web đã build được nhưng hiện vẫn là giao diện mẫu React/Vite, chưa có màn hình nghiệp vụ Gym.
+
+Tài liệu SwaggerHub là **đặc tả API**, không phải server đang chạy. Hiện chưa có API server public để người ngoài gửi request; có thể chạy API local theo hướng dẫn bên dưới.
+
+## Có gì trong dự án?
+
+| Phần | Công nghệ | Địa chỉ mặc định |
 |---|---|---|
-| Web | React 19 + Vite + Tailwind 4 | 5173 |
-| API | NestJS + TypeORM + JWT | 3000 (Swagger: `/docs`) |
-| AI | Python + FastAPI + scikit-learn | 8000 |
-| DB | PostgreSQL 18 (Docker) | 5432 (mặc định) |
+| API | NestJS, TypeORM, JWT | `http://localhost:3000/api` |
+| Tài liệu API | Swagger | `http://localhost:3000/docs` |
+| Web | React 19, Vite 8, Tailwind CSS 4 | `http://localhost:5173` |
+| AI service | Python, FastAPI | `http://localhost:8000` |
+| Database | PostgreSQL 18 | `localhost:5432` |
 
-## Tiến độ
+Tài liệu API: [SwaggerHub - GymSystem 1.0.0](https://app.swaggerhub.com/apis-docs/gymmanagement/GymSystem/1.0.0?view=uiDocs).
 
-| Hạng mục | Trạng thái |
-|---|---|
-| Khung dự án, DB entities, migration Init, seed | ✅ |
-| Auth (JWT + refresh xoay vòng), RBAC, quản lý tài khoản | ✅ |
-| Members, Packages, Payments | ✅ bước 2 |
-| Trainers, Classes (xung đột lịch) | ✅ |
-| Bookings + Waitlist (chống đặt vượt sức chứa) | ✅ |
-| Check-in QR, điểm danh thủ công, scheduler | ✅ |
-| Dashboard | ⬜ |
-| Dự đoán no-show (luật + logistic regression) | ⬜ |
-| Giao diện web | ⬜ (hiện là trang mẫu Vite) |
+### Nghiệp vụ API hiện có
 
-## Chạy nhanh (5 bước)
+- Đăng nhập, refresh/logout token, đổi mật khẩu và phân quyền theo vai trò.
+- Quản lý tài khoản, hội viên, huấn luyện viên và khung giờ rảnh.
+- Quản lý gói tập, thanh toán và hoàn tiền.
+- Tạo lớp, phân công huấn luyện viên, đặt chỗ, danh sách chờ và hủy/đổi lịch lớp.
+- Check-in, điểm danh, thông báo và nhật ký hoạt động.
+- Dashboard, cấu hình vận hành và scheduler xử lý lớp/gói đến hạn.
+- Chấm điểm nguy cơ no-show, hiển thị cờ rủi ro cho quản lý và gửi nhắc lớp theo điều kiện.
 
-### 0. Cần cài sẵn
-- **Git**, **Node.js LTS (22 trở lên)**
-- **Docker** (Docker Desktop, hoặc Docker cài trong WSL2)
-- **Python 3.11+** (chỉ cần nếu chạy dịch vụ AI)
+Các vai trò chính: **Quản trị viên (admin)**, **Quản lý (manager)**, **Huấn luyện viên (trainer)** và **Hội viên (member)**. Quyền truy cập tùy endpoint.
 
-### 1. Clone và cài thư viện
-```bash
-git clone <repo-url> gym-system
+## Chạy lần đầu trên Windows
+
+Các lệnh dưới đây dùng **PowerShell** tại thư mục gốc repository. Python chỉ cần thiết nếu bạn muốn bật AI service hoặc chạy kiểm thử AI.
+
+### 1. Cài công cụ cần thiết
+
+Cài đặt:
+
+- Git
+- Node.js 22 LTS và npm
+- Docker Desktop có Docker Compose
+- Python 3.11+ nếu muốn chạy AI service
+
+Kiểm tra nhanh:
+
+```powershell
+node --version
+npm --version
+docker compose version
+```
+
+Nếu muốn bật AI, kiểm tra thêm `python --version`.
+
+### 2. Lấy mã nguồn và cài dependencies
+
+Thay `<repo-url>` bằng URL repository mà bạn được cung cấp:
+
+```powershell
+git clone <repo-url>
 cd gym-system
-cp .env.example .env          # Windows PowerShell: copy .env.example .env
+Copy-Item .env.example .env
 npm run install:all
 ```
 
-### 2. Bật database
-```bash
-npm run db                    # Docker Desktop / Linux / macOS
-npm run db:wsl                # Windows dùng Docker trong WSL2
+`install:all` cài dependencies ở thư mục gốc, API và web. Lệnh này **không** cài Python dependencies. `.env.example` có giá trị mẫu để chạy local; hãy thay các secret mẫu trước khi dùng môi trường chia sẻ.
+
+> Nếu bạn đã có bản mã nguồn trên máy, bắt đầu từ `cd gym-system`, sau đó chạy `Copy-Item` và `npm run install:all`.
+
+### 3. Khởi động PostgreSQL
+
+```powershell
+npm run db
+docker compose ps
 ```
-Chờ vài giây cho DB sẵn sàng (`docker compose ps` thấy `healthy`).
 
-> Máy đã có PostgreSQL chiếm cổng 5432? Sửa `DB_PORT=5433` trong `.env` rồi chạy lại bước này.
+Chờ service `db` chuyển sang trạng thái `healthy` trước khi tiếp tục.
 
-### 3. Tạo bảng và dữ liệu mẫu
-```bash
+Nếu cổng `5432` đang được một PostgreSQL khác sử dụng, đổi `DB_PORT` trong file `.env` sang một cổng trống, ví dụ `5433`, rồi chạy lại `npm run db`. Compose và API cùng đọc giá trị này.
+
+### 4. Tạo schema và dữ liệu mẫu
+
+```powershell
 npm run migrate
 npm run seed
 ```
 
-### 4. Chạy
-```bash
-npm run dev:core              # API + Web
-npm run dev                   # API + Web + AI (cần bước "Dịch vụ AI" bên dưới)
+Seed tạo tài khoản mẫu, hai gói tập và sáu lớp. Nếu database đã có user, seed sẽ bỏ qua để tránh ghi đè dữ liệu.
+
+### 5. Chạy API
+
+Tại thư mục gốc repository:
+
+```powershell
+npm --prefix apps/api run start:dev
 ```
-- API: http://localhost:3000/api
-- Swagger: http://localhost:3000/docs
-- Web: http://localhost:5173
 
-### 5. Kiểm tra (Windows)
-Với API đang chạy ở terminal khác:
-```bash
-npm run smoke
+Để terminal này chạy. Mở `http://localhost:3000/docs` để xem Swagger; các endpoint API có prefix `/api`.
+
+Đăng nhập thử bằng `POST /api/auth/login`:
+
+```json
+{
+  "email": "admin@gym.local",
+  "password": "Passw0rd!"
+}
 ```
-Thấy **TẤT CẢ ĐẠT** là môi trường chuẩn.
-Script cần DB vừa seed xong, chạy lại lần 2 thì reset DB trước (xem bên dưới).
 
-## Tài khoản mẫu
+Copy `accessToken` trong kết quả, bấm **Authorize** trong Swagger và dán token để gọi các endpoint cần đăng nhập.
 
-Mật khẩu chung: `Passw0rd!`
+### 6. (Tùy chọn) Chạy Web
 
-| Vai trò | Email |
+Mở terminal PowerShell mới tại thư mục gốc:
+
+```powershell
+npm --prefix apps/web run dev
+```
+
+Mở `http://localhost:5173`. Vite proxy các request `/api` sang API ở cổng `3000`. Giao diện hiện là React/Vite starter, chưa phải giao diện quản lý phòng gym. Có thể kiểm tra build bằng `npm --prefix apps/web run build`.
+
+## Tài khoản seed
+
+Mật khẩu của tất cả tài khoản seed: **`Passw0rd!`**
+
+| Vai trò | Tài khoản |
 |---|---|
 | Quản trị viên | `admin@gym.local` |
 | Quản lý | `manager@gym.local` |
-| Huấn luyện viên | `trainer1@gym.local` … `trainer3@gym.local` |
-| Hội viên | `member1@gym.local` … `member8@gym.local` |
+| Huấn luyện viên | `trainer1@gym.local`, `trainer2@gym.local`, `trainer3@gym.local` |
+| Hội viên | `member1@gym.local` đến `member8@gym.local` |
 
-Dữ liệu seed: 2 gói (1 tháng, 10 buổi), 6 lớp trong 3 ngày tới. Lớp "18h ngày mai" có sức chứa 2 để dễ thử lớp đầy và danh sách chờ.
+Đây là thông tin đăng nhập dành cho môi trường phát triển, không sử dụng trong production.
 
-## Thử API bằng Swagger
-1. Mở `/docs`, gọi `POST /api/auth/login`, copy `accessToken`.
-2. Bấm **Authorize** ở góc trên, dán token.
-3. Thử `GET /api/auth/me`, `GET /api/users` (chỉ admin gọi được, vai trò khác sẽ nhận 403).
+## AI no-show (tùy chọn)
 
-## Dịch vụ AI (tùy chọn)
-```bash
+AI service đọc `.env` ở thư mục gốc repository và dùng chung PostgreSQL với API. `AI_SERVICE_KEY` phải được cấu hình giống nhau cho API và AI. Giá trị mặc định `NOSHOW_APPROACH=rule_based` dùng baseline luật; mô hình logistic là tùy chọn.
+
+Tạo môi trường Python và cài dependencies:
+
+```powershell
 cd apps/ai
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1          # Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
+.\.venv\Scripts\python -m pip install -r requirements.txt
 ```
-Lần đầu trên Windows nếu bị chặn script: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
-Kiểm tra: http://localhost:8000/health trả `{"ok": true}`.
 
-## Lệnh hay dùng
+Chạy kiểm thử và (nếu muốn) đánh giá rồi huấn luyện mô hình trên dữ liệu mô phỏng:
+
+```powershell
+.\.venv\Scripts\python -m pytest -q -p no:cacheprovider --basetemp=tests\.pytest-tmp
+.\.venv\Scripts\python -m app.noshow.evaluate
+.\.venv\Scripts\python -m app.noshow.train --source sim
+```
+
+Lệnh train tạo `apps/ai/models/noshow_logreg.joblib`. Để dùng điểm từ mô hình thay vì baseline luật, đặt `NOSHOW_APPROACH=learned_model` trong `.env` rồi khởi động lại API. Nếu chưa có artifact mô hình, chọn `rule_based` để vẫn có điểm dự đoán.
+
+Khởi động AI service trong terminal riêng (tại `apps/ai`):
+
+```powershell
+.\.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
+```
+
+Kiểm tra `http://localhost:8000/health`. API gọi AI bất đồng bộ sau khi tạo/hủy booking hoặc check-in; nếu AI đang tắt, các thao tác cốt lõi vẫn hoạt động, còn endpoint batch-score của admin trả `503`. Quản lý có thể xem điểm tại `GET /api/bookings/{id}/noshow-score`; `POST /api/noshow/batch-score` dành cho admin. Scheduler tạo nhắc lớp cho booking đủ điều kiện theo điểm rủi ro, mốc nhắc và hạn hủy.
+
+Trên Linux/macOS, thay `.\\.venv\\Scripts\\python` bằng `.venv/bin/python`.
+
+## Chạy smoke tests (Windows)
+
+Smoke tests gọi API đang chạy và tạo/cập nhật dữ liệu trong database. Dùng database phát triển có thể xóa được; **không chạy trên dữ liệu cần giữ**.
+
+Để bắt đầu từ dữ liệu sạch:
+
+```powershell
+npm run db:reset
+npm run migrate
+npm run seed
+```
+
+> `db:reset` xóa Docker volume của database local. Mọi dữ liệu trong database đó sẽ mất.
+
+Đảm bảo API đang chạy ở terminal khác, rồi mở terminal PowerShell mới tại thư mục gốc và chạy:
+
+```powershell
+npm run smoke
+```
+
+Kết quả thành công kết thúc bằng `TẤT CẢ ĐẠT`. Các script được viết cho Windows PowerShell và có thể làm thay đổi dữ liệu; để chạy lại toàn bộ suite, reset database rồi migrate/seed lại như trên. Script `smoke:ops` bỏ qua test nếu giờ Việt Nam đã từ 22:00 trở đi.
+
+Có thể chạy riêng từng nhóm:
+
+| Lệnh | Nhóm kiểm tra |
+|---|---|
+| `npm run smoke:auth` | Đăng nhập và phân quyền |
+| `npm run smoke:members` | Hội viên, gói tập, thanh toán |
+| `npm run smoke:classes` | Huấn luyện viên và lớp |
+| `npm run smoke:bookings` | Đặt chỗ và hủy đặt chỗ |
+| `npm run smoke:waitlist` | Danh sách chờ |
+| `npm run smoke:checkin` | Check-in và điểm danh |
+| `npm run smoke:scheduler` | Tác vụ định kỳ |
+| `npm run smoke:ops` | Cấu hình, audit, thông báo và dashboard |
+| `npm run smoke:noshow` | Phân quyền no-show, roster, nhắc lớp và tích hợp AI |
+
+`smoke:noshow` cần chạy trước 22:00 giờ Việt Nam; phần kiểm tra gửi nhắc lớp chỉ chạy trước 20:00. Khi AI tắt, script bỏ qua các kiểm thử cần AI và xác nhận batch-score trả `503`. Để kiểm tra tích hợp đầy đủ, bật AI service trước khi chạy script. `smoke:noshow` trả mã lỗi khác 0 nếu có test `FAIL`.
+
+## Cấu hình môi trường
+
+File `.env.example` liệt kê các biến được dự án sử dụng. Khi chạy local, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS` và `DB_NAME` phải khớp với PostgreSQL trong Docker Compose. JWT dùng hai secret riêng cho access token và refresh token; hãy thay các giá trị mẫu nếu dùng môi trường chia sẻ.
+
+`AI_SERVICE_URL` trỏ từ API đến AI service; `AI_SERVICE_KEY` bảo vệ các request nội bộ giữa hai service; `NOSHOW_APPROACH` nhận `rule_based` hoặc `learned_model`. Dịch vụ Python cũng đọc thông tin DB từ `.env` gốc. Không commit `.env`, secret thật hoặc dữ liệu production lên Git.
+
+## Lệnh thường dùng
 
 | Lệnh | Tác dụng |
 |---|---|
-| `npm run dev:core` / `npm run dev` | Chạy API + Web (+ AI) |
-| `npm run db` / `db:wsl` | Bật DB |
-| `npm run db:reset` / `db:reset:wsl` | **Xóa sạch DB** rồi bật lại (sau đó chạy `migrate` và `seed`) |
-| `npm run migrate` | Chạy migration |
-| `npm run seed` | Nạp dữ liệu mẫu (bỏ qua nếu DB đã có dữ liệu) |
-| `npm run smoke:auth` | Test tự động auth + RBAC |
-| `npm run smoke:members` | Test tự động Members, Packages, Payments |
-| `npm run smoke:classes` | Test tự động Trainers, Classes (xung đột lịch) |
-| `npm run smoke:bookings` | Test tự động Bookings |
-| `npm run smoke:waitlist` | Test tự động Waitlist |
+| `npm run db` | Khởi động PostgreSQL bằng Docker Compose |
+| `npm run db:wsl` | Khởi động PostgreSQL qua Docker trong WSL |
+| `npm run db:reset` | Xóa volume DB local và tạo database mới |
+| `npm run db:reset:wsl` | Reset database qua Docker trong WSL |
+| `npm run migrate` | Chạy các migration |
+| `npm run seed` | Nạp dữ liệu mẫu nếu database chưa có user |
 | `npm --prefix apps/api run build` | Build API |
-| `npm --prefix apps/api run migration:generate -- src/migrations/<Tên>` | Sinh migration sau khi sửa entity |
+| `npm --prefix apps/web run build` | Type-check và build Web |
+| `npm run smoke:noshow` | Chạy smoke tests no-show |
 
-## Cấu trúc thư mục
-```
+## Cấu trúc repository
+
+```text
 gym-system/
-├─ apps/
-│  ├─ api/            NestJS: src/entities, src/migrations, src/auth, src/users, ...
-│  ├─ web/            React (Vite)
-│  └─ ai/             FastAPI: no-show, chatbot
-├─ scripts/           smoke-auth.ps1
-├─ docker-compose.yml
-└─ .env.example
+├── apps/
+│   ├── api/       NestJS API, migrations, entities, seed và công cụ
+│   ├── web/       React/Vite starter
+│   └── ai/        FastAPI, scoring no-show, train/evaluate và tests
+├── docs/          Tài liệu dự án
+├── scripts/       Smoke tests PowerShell
+├── docker-compose.yml
+└── .env.example
 ```
 
-## Quy ước làm việc
-- Nhánh `main` luôn chạy được. Mỗi việc một nhánh `feat/...`, merge bằng Pull Request.
-- Commit: `feat:`, `fix:`, `chore:`, `docs:`.
-- **Không dùng `synchronize`**. Đổi entity thì sinh migration mới và commit chung PR. Người kia pull xong chạy `npm run migrate`.
-- Không sửa migration đã được merge.
-- Entity mới phải được thêm vào `apps/api/src/entities/index.ts`.
-- Không commit `.env`. Biến mới thì thêm vào `.env.example`.
-- Where có thể `undefined` thì dựng điều kiện theo kiểu `if (x) where.x = x`, vì TypeORM 1.x ném lỗi khi gặp giá trị `undefined`.
+## Xử lý sự cố
 
-## Gặp lỗi?
-
-| Triệu chứng | Cách xử lý |
+| Hiện tượng | Cách xử lý |
 |---|---|
-| `password authentication failed for user "gym"` | Có Postgres khác chiếm cổng 5432. Đổi `DB_PORT=5433` trong `.env` và chạy lại `npm run db`. Nếu vẫn lỗi: `npm run db:reset` (volume cũ giữ mật khẩu cũ). |
-| `ECONNREFUSED` khi migrate hoặc chạy API | DB chưa chạy hoặc chưa healthy. Chạy `npm run db` rồi chờ vài giây. |
-| `Unauthorized` / `403` khi test | Token hết hạn (15 phút), đăng nhập lại. 403 nghĩa là sai vai trò. |
-| VS Code báo lỗi import dù đã sửa | `Ctrl+Shift+P` → **TypeScript: Restart TS Server**. |
-| PowerShell không activate được venv | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. |
-| `smoke` báo sai số user | DB đã bị thêm dữ liệu từ lần chạy trước. `npm run db:reset`, `migrate`, `seed`, rồi chạy lại. |
-| Docker trong WSL không chạy | `wsl sudo service docker start` (hoặc bật `systemd=true` trong `/etc/wsl.conf`). |
+| `ECONNREFUSED` khi migrate hoặc chạy API | Kiểm tra `docker compose ps`, chờ DB `healthy`, rồi đối chiếu cấu hình DB trong `.env`. |
+| `password authentication failed` | Kiểm tra `DB_USER`/`DB_PASS`. Nếu volume cũ được tạo với mật khẩu khác, chỉ reset bằng `npm run db:reset` khi chắc chắn dữ liệu local có thể xóa. |
+| Cổng `5432` đã được sử dụng | Đặt `DB_PORT=5433` (hoặc cổng trống khác) trong `.env`, sau đó khởi động lại Compose. |
+| `401 Unauthorized` | Đăng nhập lại để lấy access token mới; token mẫu có thời hạn ngắn. |
+| `403 Forbidden` | Tài khoản đã đăng nhập nhưng không có vai trò phù hợp với endpoint. |
+| Seed báo đã bỏ qua | Database đã có user. Muốn tạo lại dữ liệu mẫu từ đầu, reset database local rồi chạy migrate và seed. |
+| AI endpoint báo `503` | Kiểm tra AI service đang chạy ở cổng `8000`, `AI_SERVICE_URL` đúng và `AI_SERVICE_KEY` khớp ở hai service. |
+| Pytest báo lỗi quyền ở cache/temp trên Windows | Dùng lệnh pytest có `-p no:cacheprovider --basetemp=tests\.pytest-tmp` như hướng dẫn. |
+| PowerShell không chạy script AI | Dùng trực tiếp `.\.venv\Scripts\python ...` như hướng dẫn thay vì activate virtual environment. |
+| Docker chạy trong WSL | Dùng `npm run db:wsl`; đảm bảo Docker service trong WSL đã được khởi động. |
+
+## Đóng góp
+
+- Tạo branch riêng cho từng thay đổi và mở Pull Request.
+- Dùng tiền tố commit phù hợp như `feat:`, `fix:`, `chore:` hoặc `docs:`.
+- Không bật TypeORM `synchronize`; thay đổi entity cần đi cùng migration mới.
+- Không sửa migration đã được merge; không commit `.env` hoặc secret.

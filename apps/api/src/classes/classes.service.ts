@@ -13,11 +13,13 @@ import { TrainerProfile } from '../entities/trainer-profile.entity';
 import { User } from '../entities/user.entity';
 import { WaitlistEntry } from '../entities/waitlist-entry.entity';
 import { notify } from '../notifications/notify';
+import { NoshowService } from '../noshow/noshow.service';
+import { SettingsService } from '../settings/settings.service';
 import { CreateClassDto, ListClassesQuery, UpdateClassDto } from './classes.dto';
 
 @Injectable()
 export class ClassesService {
-  constructor(private ds: DataSource) {}
+  constructor(private ds: DataSource, private noshow: NoshowService, private settings: SettingsService) {}
 
   /** UC-04: lịch lớp. Quản lý thấy mọi trạng thái, vai trò khác chỉ thấy lớp đang lên lịch */
   async list(q: ListClassesQuery, me: AuthUser) {
@@ -133,12 +135,21 @@ export class ClassesService {
     });
     const checkIns = bookings.length ? await m.find(CheckIn, { where: { bookingId: In(bookings.map((b) => b.id)) } }) : [];
     const byBooking = new Map(checkIns.map((ci) => [ci.bookingId, ci]));
+    const isManager = me.role === Role.MANAGER;
+    const risk = isManager ? await this.noshow.latestScores(bookings.map((b) => b.id)) : null;
+    const tau = isManager ? await this.settings.getNumber('risk_threshold') : null;
     return {
       class: this.view(c),
-      roster: bookings.map((b) => ({
-        bookingId: b.id, memberId: b.memberId, fullName: b.member.user.fullName, status: b.status,
-        checkedInAt: byBooking.get(b.id)?.checkedInAt ?? null, method: byBooking.get(b.id)?.method ?? null,
-      })),
+      ...(isManager ? { riskThreshold: tau } : {}),
+      roster: bookings.map((b) => {
+        const bookingRisk = risk?.get(b.id);
+        const { riskScore, ...riskDetails } = bookingRisk ?? {};
+        return {
+          bookingId: b.id, memberId: b.memberId, fullName: b.member.user.fullName, status: b.status,
+          checkedInAt: byBooking.get(b.id)?.checkedInAt ?? null, method: byBooking.get(b.id)?.method ?? null,
+          ...(risk ? { risk: bookingRisk ? { ...riskDetails, score: riskScore } : null } : {}),
+        };
+      }),
     };
   }
 

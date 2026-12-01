@@ -13,6 +13,7 @@ import { MemberPackage } from '../entities/member-package.entity';
 import { MemberProfile } from '../entities/member-profile.entity';
 import { WaitlistEntry } from '../entities/waitlist-entry.entity';
 import { notify } from '../notifications/notify';
+import { NoshowService } from '../noshow/noshow.service';
 import { SettingsService } from '../settings/settings.service';
 
 const EXPIRING_DAYS = 3;     // FR-31: nhắc khi gói thời hạn còn <= 3 ngày
@@ -23,7 +24,7 @@ export class SchedulerService {
   private readonly log = new Logger(SchedulerService.name);
   private chain: Promise<unknown> = Promise.resolve(); // xếp hàng các lượt chạy, không chạy chồng nhau
 
-  constructor(private ds: DataSource, private settings: SettingsService) {}
+  constructor(private ds: DataSource, private settings: SettingsService, private noshow: NoshowService) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
   async tick() {
@@ -43,7 +44,7 @@ export class SchedulerService {
   private async runOnce() {
     const out = {
       waitlistsExpired: 0, classesProcessed: 0, completed: 0, noShow: 0,
-      packagesExpired: 0, packagesActivated: 0, notified: 0, errors: 0,
+      packagesExpired: 0, packagesActivated: 0, notified: 0, reminded: 0, errors: 0,
     };
     try { out.waitlistsExpired = await this.closeWaitlists(); }
     catch (e: any) { out.errors++; this.log.error(`closeWaitlists: ${e?.message}`); }
@@ -60,6 +61,9 @@ export class SchedulerService {
 
     try { out.notified = await this.notifyExpiringPackages(); }
     catch (e: any) { out.errors++; this.log.error(`notifyExpiringPackages: ${e?.message}`); }
+
+    try { out.reminded = await this.sendRiskReminders(); }
+    catch (e: any) { out.errors++; this.log.error(`sendRiskReminders: ${e?.message}`); }
     return out;
   }
 
@@ -192,5 +196,36 @@ export class SchedulerService {
       });
     }
     return rows.length;
+  }
+
+  private async sendRiskReminders() {
+    const tau = await this.settings.getNumber('risk_threshold');
+    const hours = await this.settings.getNumber('reminder_hours_before');
+    const cutoff = await this.settings.getNumber('cancel_cutoff_minutes');
+    const rows = await this.ds.query(
+      `INSERT INTO "Notifications" (user_id, type, title, message, booking_id)
+       SELECT b.member_id, 'class_reminder'::"Notifications_type_enum", 'Nhắc lớp sắp diễn ra',
+              'Lớp "' || c.title || '" bắt đầu lúc ' || to_char(c.start_time AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI')
+                || '. Nếu không thể tham dự, hãy hủy lượt đặt trước '
+                || to_char((c.start_time - make_interval(mins => $3::int)) AT TIME ZONE 'Asia/Ho_Chi_Minh', 'HH24:MI')
+                || ' để nhường chỗ cho người khác.',
+              b.id
+       FROM "Bookings" b
+       JOIN "GymClasses" c ON c.id = b.class_id
+       JOIN "Users" u ON u.id = b.member_id AND u.status = 'active'
+       JOIN LATERAL (SELECT p.risk_score FROM "NoShowPredictions" p
+                     WHERE p.booking_id = b.id AND p.approach = $4::"NoShowPredictions_approach_enum"
+                     ORDER BY p.scored_at DESC LIMIT 1) s ON true
+       WHERE b.status = 'confirmed' AND c.status = 'scheduled' AND c.start_time > NOW()
+         AND NOT EXISTS (SELECT 1 FROM "CheckIns" ci WHERE ci.booking_id = b.id)
+         AND s.risk_score >= $1::float8
+         AND NOW() >= c.start_time - make_interval(hours => $2::int)
+         AND NOW() <= c.start_time - make_interval(mins => $3::int)
+         AND b.created_at <= c.start_time - make_interval(hours => $2::int)
+       ON CONFLICT DO NOTHING
+       RETURNING booking_id`,
+      [tau, hours, cutoff, this.noshow.activeApproach],
+    );
+    return Array.isArray(rows) ? rows.length : 0;
   }
 }

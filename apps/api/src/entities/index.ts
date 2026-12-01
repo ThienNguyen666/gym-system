@@ -3,7 +3,9 @@ import { Booking } from './booking.entity';
 import { CheckIn } from './check-in.entity';
 import { GymClass } from './gym-class.entity';
 import { MemberPackage } from './member-package.entity';
+import { MemberFeature } from './member-feature.entity';
 import { MemberProfile } from './member-profile.entity';
+import { NoShowPrediction } from './no-show-prediction.entity';
 import { Notification } from './notification.entity';
 import { Package } from './package.entity';
 import { Payment } from './payment.entity';
@@ -18,5 +20,5 @@ import { WaitlistEntry } from './waitlist-entry.entity';
 export const ALL_ENTITIES = [
   User, RefreshToken, MemberProfile, TrainerProfile, Package, MemberPackage,
   GymClass, Booking, WaitlistEntry, CheckIn, Payment, TrainerAvailability,
-  Setting, AuditLog, Notification,
+  Setting, AuditLog, Notification, NoShowPrediction, MemberFeature,
 ];
