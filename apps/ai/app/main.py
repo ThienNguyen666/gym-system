@@ -24,6 +24,11 @@ class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     history: list[HistoryItem] = Field(default_factory=list, max_length=20)
 
+def require_key(x_service_key: str = Header(default="")) -> None:
+    """NestJS gọi kèm khóa dịch vụ (AI_SERVICE_KEY); không có khóa thì từ chối."""
+    if not config.SERVICE_KEY or not hmac.compare_digest(x_service_key, config.SERVICE_KEY):
+        raise HTTPException(status_code=401, detail="Sai khóa dịch vụ")
+
 @app.post("/chat", dependencies=[Depends(require_key)])
 def chat(body: ChatIn):
     try:
@@ -33,12 +38,6 @@ def chat(body: ChatIn):
         raise HTTPException(status_code=503, detail="Dịch vụ LLM không khả dụng")
     return {"reply": res.reply, "tools_used": res.tools_used}
     
-def require_key(x_service_key: str = Header(default="")) -> None:
-    """NestJS gọi kèm khóa dịch vụ (AI_SERVICE_KEY); không có khóa thì từ chối."""
-    if not config.SERVICE_KEY or not hmac.compare_digest(x_service_key, config.SERVICE_KEY):
-        raise HTTPException(status_code=401, detail="Sai khóa dịch vụ")
-
-
 @app.get("/health")
 def health():
     m = model_mod.get_model()

@@ -2,30 +2,25 @@ import json
 from types import SimpleNamespace as NS
 
 from app.chatbot import orchestrator, tools
+from app.chatbot.llm import LLMUnavailable, ToolCall, Turn
 
 ME = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 
 
-class FakeClient:
-    def __init__(self, scripted):
-        self.scripted, self.calls, self.messages = list(scripted), [], self
+class FakeLLM:
+    def __init__(self, turns):
+        self.turns, self.seen = list(turns), []
 
-    def create(self, **kw):
-        self.calls.append(kw)
-        return self.scripted.pop(0)
+    def to_contents(self, msgs):
+        return list(msgs)
 
+    def generate(self, contents, system):
+        self.seen.append(list(contents))
+        return self.turns.pop(0)
 
-def resp(stop, *blocks):
-    return NS(stop_reason=stop, content=list(blocks))
-
-
-def text(t):
-    return NS(type="text", text=t)
-
-
-def tool_use(name, inp, id="t1"):
-    return NS(type="tool_use", name=name, input=inp, id=id)
+    def tool_results(self, turn, outputs):
+        return [{"tool_results": outputs}]
 
 
 class FakeHttp:
@@ -64,41 +59,37 @@ def test_call_tool_validates_args_and_errors():
 
 def test_run_chat_tool_loop_keeps_member_id_out_of_llm():
     calls = []
-    client = FakeClient([
-        resp("tool_use", tool_use("get_my_bookings", {"member_id": OTHER, "status": "confirmed"})),
-        resp("end_turn", text("Bạn có 1 lớp Yoga.")),
+    llm = FakeLLM([
+        Turn("", [ToolCall("1", "get_my_bookings", {"member_id": OTHER, "status": "confirmed"})]),
+        Turn("Bạn có 1 lớp Yoga."),
     ])
-    out = orchestrator.run_chat(ME, "Tôi đặt lớp nào?", [], client=client,
+    out = orchestrator.run_chat(ME, "Tôi đặt lớp nào?", [], llm=llm,
                                 executor=lambda n, a, m: calls.append((n, a, m)) or {"items": [{"classTitle": "Yoga"}]})
     assert out.reply == "Bạn có 1 lớp Yoga." and out.tools_used == ["get_my_bookings"]
     assert calls[0][2] == ME  # member_id đến từ request, không từ LLM
-    assert ME not in json.dumps(client.calls[0]["messages"], default=str)  # LLM không thấy member_id
-    assert any(m["role"] == "user" and isinstance(m["content"], list) for m in client.calls[1]["messages"])
+    assert ME not in json.dumps(llm.seen[0], default=str)  # LLM không thấy member_id
+    assert any(isinstance(c, dict) and "tool_results" in c for c in llm.seen[1])
 
 
 def test_run_chat_no_tool_for_greeting():
-    out = orchestrator.run_chat(ME, "Xin chào", [], client=FakeClient([resp("end_turn", text("Chào bạn!"))]),
+    out = orchestrator.run_chat(ME, "Xin chào", [], llm=FakeLLM([Turn("Chào bạn!")]),
                                 executor=lambda *a: (_ for _ in ()).throw(AssertionError("không được gọi tool")))
     assert out.tools_used == []
 
 
 def test_run_chat_tool_error_and_round_limit():
-    client = FakeClient([resp("tool_use", tool_use("get_my_bookings", {}, id=f"t{i}")) for i in range(10)])
-    out = orchestrator.run_chat(ME, "?", [], client=client, executor=lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    llm = FakeLLM([Turn("", [ToolCall(f"t{i}", "get_my_bookings", {})]) for i in range(10)])
+    out = orchestrator.run_chat(ME, "?", [], llm=llm, executor=lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     assert out.reply == orchestrator.FALLBACK and len(out.tools_used) == orchestrator.MAX_TOOL_ROUNDS + 1
 
 
 def test_llm_failure_becomes_unavailable():
-    class Boom:
-        messages = None
+    class Boom(FakeLLM):
+        def generate(self, contents, system):
+            raise LLMUnavailable("timeout")
 
-        def __init__(self):
-            self.messages = self
-
-        def create(self, **kw):
-            raise TimeoutError("timeout")
     try:
-        orchestrator.run_chat(ME, "hi", [], client=Boom())
+        orchestrator.run_chat(ME, "hi", [], llm=Boom([]))
         assert False
     except orchestrator.LLMUnavailable:
         pass

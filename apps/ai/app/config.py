@@ -10,8 +10,8 @@ load_dotenv(ROOT / ".env")
 
 SERVICE_KEY = os.getenv("AI_SERVICE_KEY", "")
 MODEL_PATH = Path(os.getenv("NOSHOW_MODEL_PATH", ROOT / "apps" / "ai" / "models" / "noshow_logreg.joblib"))
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-5-5")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-4-hydrogen")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
 NEST_API_URL = os.getenv("NEST_API_URL", "http://localhost:3000/api").rstrip("/")
 

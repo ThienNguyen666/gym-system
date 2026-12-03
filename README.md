@@ -152,6 +152,7 @@ Chạy kiểm thử và (nếu muốn) đánh giá rồi huấn luyện mô hìn
 
 ```powershell
 .\.venv\Scripts\python -m pytest -q -p no:cacheprovider --basetemp=tests\.pytest-tmp
+.\.venv\Scripts\python -m pytest tests\test_chatbot.py -q -p no:cacheprovider --basetemp=tests\.pytest-tmp
 .\.venv\Scripts\python -m app.noshow.evaluate
 .\.venv\Scripts\python -m app.noshow.train --source sim
 ```
@@ -203,8 +204,11 @@ Có thể chạy riêng từng nhóm:
 | `npm run smoke:scheduler` | Tác vụ định kỳ |
 | `npm run smoke:ops` | Cấu hình, audit, thông báo và dashboard |
 | `npm run smoke:noshow` | Phân quyền no-show, roster, nhắc lớp và tích hợp AI |
+| `npm run smoke:chatbot` | Phân quyền, lịch sử và endpoint nội bộ chatbot |
 
 `smoke:noshow` cần chạy trước 22:00 giờ Việt Nam; phần kiểm tra gửi nhắc lớp chỉ chạy trước 20:00. Khi AI tắt, script bỏ qua các kiểm thử cần AI và xác nhận batch-score trả `503`. Để kiểm tra tích hợp đầy đủ, bật AI service trước khi chạy script. `smoke:noshow` trả mã lỗi khác 0 nếu có test `FAIL`.
+
+`smoke:chatbot` mặc định không gọi Gemini để tránh phụ thuộc quota/độ sẵn sàng của model. Các kiểm thử orchestration chatbot dùng `FakeLLM` chạy offline bằng lệnh pytest ở trên. Muốn chạy thêm kiểm thử live với Gemini, đặt `CHATBOT_LIVE_LLM=1` trong `.env` ở thư mục gốc rồi chạy `npm run smoke:chatbot`; đặt `0` để tắt. Script cũng nhận biến môi trường PowerShell nếu đã được đặt. Model free-tier vẫn có thể quá tải hoặc chọn tool không ổn định, và tùy cấu hình tài khoản có thể tiêu thụ quota/billing.
 
 ## Cấu hình môi trường
 

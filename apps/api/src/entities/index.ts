@@ -1,5 +1,6 @@
 import { AuditLog } from './audit-log.entity';
 import { Booking } from './booking.entity';
+import { ChatMessage } from './chat-message.entity';
 import { CheckIn } from './check-in.entity';
 import { GymClass } from './gym-class.entity';
 import { MemberPackage } from './member-package.entity';
@@ -19,6 +20,6 @@ import { WaitlistEntry } from './waitlist-entry.entity';
 // Thêm entity mới thì nhớ thêm vào đây
 export const ALL_ENTITIES = [
   User, RefreshToken, MemberProfile, TrainerProfile, Package, MemberPackage,
-  GymClass, Booking, WaitlistEntry, CheckIn, Payment, TrainerAvailability,
+  GymClass, Booking, ChatMessage, WaitlistEntry, CheckIn, Payment, TrainerAvailability,
   Setting, AuditLog, Notification, NoShowPrediction, MemberFeature,
 ];
