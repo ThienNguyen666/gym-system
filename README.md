@@ -216,6 +216,10 @@ File `.env.example` liệt kê các biến được dự án sử dụng. Khi ch
 
 `AI_SERVICE_URL` trỏ từ API đến AI service; `AI_SERVICE_KEY` bảo vệ các request nội bộ giữa hai service; `NOSHOW_APPROACH` nhận `rule_based` hoặc `learned_model`. Dịch vụ Python cũng đọc thông tin DB từ `.env` gốc. Không commit `.env`, secret thật hoặc dữ liệu production lên Git.
 
+Chatbot dùng SDK Python chính thức `google-genai` và một `GEMINI_API_KEY`. Mặc định router thử các model Gemini có Free Tier theo thứ tự `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-4-hydrogen`, `gemini-3-flash-preview`; có thể đổi thứ tự bằng `GEMINI_MODEL_CHAIN`. Timeout mỗi lần thử mặc định 10000 ms (Google yêu cầu tối thiểu 10 giây), thời hạn tổng một lượt chat 25 giây, cache câu trả lời văn bản 15 phút/500 mục; các giá trị này có thể chỉnh trong `.env`. Nếu `GEMINI_TIMEOUT_MS` thấp hơn mức API tối thiểu, AI service tự nâng lên 10000 ms và ghi cảnh báo. `CHATBOT_FAQ_JSON` tùy chọn nhận JSON object ánh xạ cụm từ FAQ sang câu trả lời tĩnh. Các lượt Gemini có tool call không được cache.
+
+Đây là best-effort failover, không phải cam kết uptime hay mức quota: giới hạn áp dụng theo project và khác nhau theo model. Free Tier chỉ không tính phí khi project/request thực sự dùng đúng Free Tier; tránh thêm model trả phí hoặc các tính năng có phí vào chain. Google có thể thay đổi model, giá và quota. Nội dung dùng Free Tier có thể được dùng để cải thiện sản phẩm theo điều khoản Google.
+
 ## Lệnh thường dùng
 
 | Lệnh | Tác dụng |
