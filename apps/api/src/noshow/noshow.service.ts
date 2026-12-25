@@ -111,6 +111,7 @@ export class NoshowService {
   }
 
   private runInBackground(path: string, action: string) {
+    if (this.config.get('NOSHOW_AUTOSCORE') === '0') return; // tắt khi đo thực nghiệm (TC1)
     void this.requestAi(path).catch((error: unknown) => {
       this.log.warn(`Không thể ${action}: ${this.errorMessage(error)}`);
     });

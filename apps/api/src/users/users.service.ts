@@ -3,6 +3,9 @@ import * as bcrypt from 'bcryptjs';
 import { DataSource, FindOptionsWhere, IsNull } from 'typeorm';
 import { AuditService } from '../audit/audit.service';
 import { Role, UserStatus } from '../entities/enums';
+import { todayVN } from '../common/date';
+import { MemberProfile } from '../entities/member-profile.entity';
+import { TrainerProfile } from '../entities/trainer-profile.entity';
 import { RefreshToken } from '../entities/refresh-token.entity';
 import { User } from '../entities/user.entity';
 
@@ -46,6 +49,32 @@ export class UsersService {
         await m.update(RefreshToken, { userId: id, revokedAt: IsNull() }, { revokedAt: new Date() });
       }
       await this.audit.log(m, actorId, 'user.set_status', { type: 'user', id }, { status });
+      return this.safe(u);
+    });
+  }
+
+  /** FR-01: gán vai trò. Chặn khi tài khoản còn lượt đặt hoặc lớp phụ trách chưa diễn ra */
+  setRole(id: string, role: Role, actorId: string) {
+    if (id === actorId) throw new BadRequestException('Không thể tự đổi vai trò của mình');
+    return this.ds.transaction(async (m) => {
+      const u = await m.findOne(User, { where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!u) throw new NotFoundException('Không tìm thấy tài khoản');
+      const from = u.role;
+      if (from === role) return this.safe(u);
+      const [{ busy }] = await m.query(
+        `SELECT EXISTS (SELECT 1 FROM "Bookings" WHERE member_id = $1 AND status = 'confirmed')
+             OR EXISTS (SELECT 1 FROM "GymClasses" WHERE trainer_id = $1 AND status = 'scheduled') AS busy`, [id]);
+      if (busy) throw new ConflictException('Tài khoản còn lượt đặt hoặc lớp phụ trách chưa xong');
+
+      if (role === Role.MEMBER && !(await m.existsBy(MemberProfile, { userId: id }))) {
+        await m.insert(MemberProfile, { userId: id, joinDate: todayVN() });
+      }
+      if (role === Role.TRAINER && !(await m.existsBy(TrainerProfile, { userId: id }))) {
+        await m.insert(TrainerProfile, { userId: id });
+      }
+      u.role = role;
+      await m.save(User, u);
+      await this.audit.log(m, actorId, 'user.set_role', { type: 'user', id }, { from, to: role });
       return this.safe(u);
     });
   }

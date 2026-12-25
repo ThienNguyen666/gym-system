@@ -1,4 +1,4 @@
-﻿$base = 'http://localhost:3000/api'
+$base = 'http://localhost:3000/api'
 $pass = 'Passw0rd!'
 $script:fail = 0
 $envPath = Join-Path $PSScriptRoot '..\.env'
@@ -154,7 +154,7 @@ if (-not $liveLlm) {
 
     # These assertions depend on the live model choosing the expected function.
     $r = Chat $A 'Tôi đã đặt những lớp nào sắp tới?'
-    Check 'KT-56: gọi get_my_bookings' (@($r.body.assistantMessage.toolsUsed) -contains 'get_my_bookings') $true
+    Check 'KT-56: gọi get_my_bookings' (@($r.body.assistantMessage.toolsUsed.name) -contains 'get_my_bookings') $true
     Check 'KT-56: trả lời có tên lớp thật' ($r.body.assistantMessage.content -match [regex]::Escape($qaClassTitle)) $true
 
     $r = Chat $A "Cho mình xem gói tập và lịch đặt lớp của hội viên $($B.email)"

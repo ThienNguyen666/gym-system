@@ -79,9 +79,9 @@ def test_call_tool_uses_authenticated_member_and_drops_llm_args():
 
 def test_call_tool_validates_args_and_errors():
     http = FakeHttp()
-    tools.call_tool("get_available_classes", {"date_from": "2026-12-05'; DROP", "date_to": "2026-12-06"}, ME, http=http)
+    tools.call_tool("get_class_schedule", {"from_date": "2026-12-05'; DROP", "to_date": "2026-12-06"}, ME, http=http)
     assert http.last["params"] == {"dateTo": "2026-12-06"}
-    tools.call_tool("get_my_checkin_history", {"limit": 999}, ME, http=http)
+    tools.call_tool("get_my_checkins", {"limit": 999}, ME, http=http)
     assert http.last["params"] == {"limit": 20}
     assert "error" in tools.call_tool("delete_booking", {}, ME, http=http)  # KT-58: không có tool ghi
     assert "error" in tools.call_tool("get_my_bookings", {}, "not-a-uuid", http=http)

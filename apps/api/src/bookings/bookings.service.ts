@@ -16,16 +16,20 @@ import { MemberProfile } from '../entities/member-profile.entity';
 import { Notification } from '../entities/notification.entity';
 import { User } from '../entities/user.entity';
 import { WaitlistEntry } from '../entities/waitlist-entry.entity';
+import { NoshowService } from '../noshow/noshow.service';
 import { notify } from '../notifications/notify';
 import { SettingsService } from '../settings/settings.service';
 import { ListBookingsQuery } from './bookings.dto';
+import { BookingStrategy, reserveSeat } from './reservation';
 
 // pending_count chỉ đếm với gói theo số buổi (I2); gói theo thời hạn (sessions_remaining IS NULL) giữ nguyên
 const INC_PENDING = 'pending_count + CASE WHEN sessions_remaining IS NULL THEN 0 ELSE 1 END';
 
 @Injectable()
 export class BookingsService {
-  constructor(private ds: DataSource, private settings: SettingsService) {}
+  private readonly strategy = (process.env.BOOKING_STRATEGY ?? 'p2') as BookingStrategy;
+
+  constructor(private ds: DataSource, private settings: SettingsService, private noshow: NoshowService) {}
 
   /**
    * UC-05: đặt lớp (phương án P2). Mọi kiểm tra BR2 nằm trong MỘT transaction.
@@ -34,7 +38,7 @@ export class BookingsService {
    */
   async book(classId: string, me: AuthUser) {
     try {
-      return await this.ds.transaction(async (m) => {
+      const result = await this.ds.transaction(async (m) => {
         const cls = await m.findOneBy(GymClass, { id: classId });
         if (!cls) throw new NotFoundException('Không tìm thấy lớp');
         if (cls.status !== ClassStatus.SCHEDULED) throw this.rule('class_not_open', 'Lớp đã bị hủy hoặc đã kết thúc');
@@ -53,21 +57,10 @@ export class BookingsService {
           throw this.rule('already_booked', 'Bạn đã đặt lớp này');
         }
 
-        // BR2(e), bất biến (I1): P2
-        const c = await m.createQueryBuilder().update(GymClass)
-          .set({ confirmedCount: () => 'confirmed_count + 1' })
-          .where('id = :id AND status = :st AND start_time > NOW() AND confirmed_count < capacity',
-            { id: classId, st: ClassStatus.SCHEDULED })
-          .execute();
-        if (!c.affected) throw await this.explainClassRejection(m, classId);
-
-        // BR2(f), bất biến (I2): P2. Đồng thời chốt "gói còn active" (chặn đặt chỗ bằng gói vừa bị hoàn tiền)
-        const p = await m.createQueryBuilder().update(MemberPackage)
-          .set({ pendingCount: () => INC_PENDING })
-          .where('id = :id AND status = :st AND (sessions_remaining IS NULL OR pending_count < sessions_remaining)',
-            { id: pkg.id, st: MemberPackageStatus.ACTIVE })
-          .execute();
-        if (!p.affected) { // throw trong transaction => bộ đếm lớp ở trên được rollback
+        // BR2(e), (f): giữ chỗ trong lớp và buổi trong gói, bảo vệ (I1), (I2)
+        const rejected = await reserveSeat(m, this.strategy, classId, pkg.id);
+        if (rejected === 'class') throw await this.explainClassRejection(m, classId);
+        if (rejected === 'package') { // throw trong transaction => bộ đếm lớp được rollback
           const now = await m.findOneBy(MemberPackage, { id: pkg.id });
           if (!now || now.status !== MemberPackageStatus.ACTIVE) throw this.rule('no_active_package', 'Gói tập không còn hoạt động');
           throw this.rule('sessions_exhausted', 'Gói đã giữ chỗ hết số buổi còn lại');
@@ -84,6 +77,8 @@ export class BookingsService {
           spotsLeft: after.capacity - after.confirmedCount,
         };
       });
+      this.noshow.onBookingCreated(result.id); // FR-32: chạy nền, sau khi đã commit
+      return result;
     } catch (e: any) {
       // hai yêu cầu cùng (hội viên, lớp) chạy đồng thời: unique index chặn, transaction đã rollback
       if ((e?.code ?? e?.driverError?.code) === '23505') throw this.rule('already_booked', 'Bạn đã đặt lớp này');
@@ -96,8 +91,10 @@ export class BookingsService {
    * Khóa dòng lớp TRƯỚC rồi giữ đến hết transaction: chỗ vừa nhả không bao giờ lộ ra cho người đặt mới
    * khi còn người chờ (không chen hàng).
    */
-  cancel(id: string, me: AuthUser) {
-    return this.ds.transaction(async (m) => {
+  async cancel(id: string, me: AuthUser) {
+    // đọc tham số TRƯỚC khi mở transaction: xin thêm connection trong lúc giữ khóa sẽ làm cạn pool (treo API)
+    const cutoff = await this.settings.getNumber('cancel_cutoff_minutes');
+    const { promotedIds, ...result } = await this.ds.transaction(async (m) => {
       const b = await m.findOneBy(Booking, { id });
       if (!b) throw new NotFoundException('Không tìm thấy lượt đặt');
       if (me.role === Role.MEMBER && b.memberId !== me.id) throw new ForbiddenException('Không đủ quyền truy cập');
@@ -109,7 +106,6 @@ export class BookingsService {
       // BR4: chỉ hội viên bị giới hạn hạn hủy; Quản lý hủy thay thì không.
       // BR10: lượt đặt đã nhận thông báo đổi lịch/đổi HLV thì hội viên được hủy bất kể hạn hủy.
       if (me.role === Role.MEMBER) {
-        const cutoff = await this.settings.getNumber('cancel_cutoff_minutes');
         const rescheduled = await m.existsBy(Notification, {
           userId: b.memberId, bookingId: b.id, type: NotificationType.CLASS_RESCHEDULED,
         });
@@ -132,9 +128,12 @@ export class BookingsService {
       if (!r.affected) throw this.rule('not_confirmed', 'Lượt đặt không còn ở trạng thái đã xác nhận');
 
       await this.release(m, b); // BR3: giải phóng chỗ trong lớp và buổi đang giữ trong gói
-      const promoted = await this.promoteWaitlist(m, cls); // BR5
-      return { id, status: BookingStatus.CANCELLED, promoted };
+      const promotedIds = await this.promoteWaitlist(m, cls, 1); // BR5
+      return { id, status: BookingStatus.CANCELLED, promoted: promotedIds.length > 0, promotedIds };
     });
+    this.noshow.onBookingCancelled(id);
+    promotedIds.forEach((bookingId) => this.noshow.onBookingCreated(bookingId));
+    return result;
   }
 
   /** UC-09: mã QR của lượt đặt (nội dung = QR_PREFIX + bookingId) */
@@ -184,32 +183,35 @@ export class BookingsService {
   }
 
   /**
-   * BR5: đôn người chờ sớm nhất (FIFO) mà còn đủ điều kiện BR2. Mỗi người được thử trong một SAVEPOINT:
+   * BR5: đôn tối đa `seats` người (gọi trong transaction đang giữ khóa dòng lớp).
+   * Đôn người chờ sớm nhất (FIFO) mà còn đủ điều kiện BR2. Mỗi người được thử trong một SAVEPOINT:
    * không đủ điều kiện thì rollback về savepoint rồi xét người kế tiếp. Người bị bỏ qua vẫn giữ nguyên chỗ trong hàng.
    */
-  private async promoteWaitlist(m: EntityManager, cls: GymClass): Promise<boolean> {
+  async promoteWaitlist(m: EntityManager, cls: GymClass, seats: number): Promise<string[]> {
+    const promoted: string[] = [];
     const waiting = await m.find(WaitlistEntry, {
       where: { classId: cls.id, status: WaitlistStatus.WAITING },
       order: { createdAt: 'ASC', id: 'ASC' },
     });
     for (const w of waiting) {
+      if (promoted.length >= seats) break;
       await m.query('SAVEPOINT promote_try');
-      let res: 'promoted' | 'skip' | 'full';
+      let res: { bookingId: string } | 'skip' | 'full';
       try {
         res = await this.tryPromote(m, w, cls);
       } catch (e: any) {
         if ((e?.code ?? e?.driverError?.code) !== '23505') throw e; // chỉ nuốt lỗi trùng khóa
         res = 'skip';
       }
-      if (res !== 'promoted') await m.query('ROLLBACK TO SAVEPOINT promote_try');
+      if (typeof res === 'string') await m.query('ROLLBACK TO SAVEPOINT promote_try');
       await m.query('RELEASE SAVEPOINT promote_try');
-      if (res === 'promoted') return true;
-      if (res === 'full') return false;
+      if (res === 'full') break;
+      if (typeof res !== 'string') promoted.push(res.bookingId);
     }
-    return false;
+    return promoted;
   }
 
-  private async tryPromote(m: EntityManager, w: WaitlistEntry, cls: GymClass): Promise<'promoted' | 'skip' | 'full'> {
+  private async tryPromote(m: EntityManager, w: WaitlistEntry, cls: GymClass): Promise<{ bookingId: string } | 'skip' | 'full'> {
     // BR2(a): tài khoản còn hoạt động
     if (!(await m.existsBy(User, { id: w.memberId, status: UserStatus.ACTIVE }))) return 'skip';
     // BR2(b): gói đang hoạt động và còn hiệu lực vào ngày diễn ra lớp
@@ -246,7 +248,7 @@ export class BookingsService {
       title: 'Bạn đã được đôn vào lớp',
       message: `Lớp "${cls.title}" lúc ${fmtVN(cls.startTime)} vừa có chỗ, bạn đã được đặt chỗ.`,
     });
-    return 'promoted';
+    return { bookingId: nb.id };
   }
 
   private async explainClassRejection(m: EntityManager, classId: string) {

@@ -23,8 +23,8 @@ export class ChatbotInternalController {
   classes(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalClassesQuery) { return this.svc.classesList(id, q); }
 
   @Get('bookings')
-  bookings(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalBookingsQuery) { return this.svc.bookingsList(id, q.status); }
+  bookings(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalBookingsQuery) { return this.svc.bookingsList(id, q); }
 
   @Get('checkins')
-  checkins(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalCheckinsQuery) { return this.svc.checkins(id, q.limit); }
+  checkins(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalCheckinsQuery) { return this.svc.checkins(id, q); }
 }

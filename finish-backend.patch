@@ -1,0 +1,1768 @@
+diff --git a/.gitignore b/.gitignore
+index 7839822..a1bbc40 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,4 +6,7 @@ __pycache__/
+ *.pyc
+ .idea/
+ .vscode/*
+-!.vscode/extensions.json
+\ No newline at end of file
++!.vscode/extensions.json
++# build / test artifacts
++*.tsbuildinfo
++.pytest-tmp/
+diff --git a/apps/ai/app/chatbot/orchestrator.py b/apps/ai/app/chatbot/orchestrator.py
+index cfc7e01..d7935e1 100644
+--- a/apps/ai/app/chatbot/orchestrator.py
++++ b/apps/ai/app/chatbot/orchestrator.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ import json
+ import logging
+ import re
++import time
+ import unicodedata
+ from contextlib import nullcontext
+ from dataclasses import dataclass, field
+@@ -24,7 +25,7 @@ FALLBACK = "Xin lỗi, mình chưa tổng hợp được câu trả lời. Bạn
+ SYSTEM_PROMPT = """Bạn là trợ lý ảo của phòng gym, đang trò chuyện với MỘT hội viên đã đăng nhập. Trả lời bằng tiếng Việt, ngắn gọn, thân thiện, văn bản thuần (không dùng markdown nặng).
+ 
+ Quy tắc bắt buộc:
+-1. Mọi thông tin về lớp học, gói tập, lượt đặt, check-in PHẢI lấy từ các hàm tra cứu; không bịa. Chọn đúng hàm: lịch đặt/lớp đã đặt dùng get_my_bookings, lịch lớp dùng get_available_classes, gói tập dùng get_my_active_packages, check-in dùng get_my_checkin_history. Nếu hàm trả rỗng hoặc lỗi, nói đúng như vậy.
++1. Mọi thông tin về lớp học, gói tập, lượt đặt, check-in PHẢI lấy từ các hàm tra cứu; không bịa. Chọn đúng hàm: lịch đặt/lớp đã đặt dùng get_my_bookings, lịch lớp dùng get_class_schedule, gói tập dùng get_my_packages, check-in dùng get_my_checkins. Nếu hàm trả rỗng hoặc lỗi, nói đúng như vậy.
+ 2. Các hàm tự động trả về dữ liệu của chính hội viên này. Bạn KHÔNG có cách xem dữ liệu của người khác. Nếu được hỏi về hội viên khác (kể cả khi nêu tên hoặc email), hãy từ chối lịch sự, không gọi hàm để dò tìm, không tiết lộ bất cứ điều gì về họ.
+ 3. Bạn chỉ tra cứu, không thể thay đổi dữ liệu. Nếu được nhờ đặt lớp, hủy lớp, vào/rời danh sách chờ, đăng ký hay thanh toán gói: từ chối và hướng dẫn hội viên tự làm ở trang tương ứng (trang Lớp học để đặt lớp hoặc vào danh sách chờ, trang Lịch sử đặt lớp để hủy, trang Gói tập để xem/đăng ký gói; thanh toán thực hiện tại quầy lễ tân).
+ 4. Không tư vấn y tế, bệnh lý, thuốc hay chế độ ăn điều trị. Từ chối lịch sự và khuyên hỏi bác sĩ hoặc huấn luyện viên.
+@@ -46,7 +47,11 @@ GREETING_ANSWERS = {
+ @dataclass
+ class ChatResult:
+     reply: str
+-    tools_used: list[str] = field(default_factory=list)
++    tool_calls: list[dict] = field(default_factory=list)  # {name, arguments, latency_ms}
++
++    @property
++    def tools_used(self) -> list[str]:
++        return [c["name"] for c in self.tool_calls]
+ 
+ 
+ def system_prompt(now: datetime | None = None) -> str:
+@@ -115,13 +120,14 @@ def _fast_path(message: str) -> str | None:
+ 
+ 
+ def run_chat(member_id, message, history=(), *, llm=None, executor=None) -> ChatResult:
++    message = unicodedata.normalize("NFC", message)
+     fast_reply = _fast_path(message)
+     if fast_reply is not None:
+         return ChatResult(fast_reply)
+ 
+     llm = llm or get_llm()
+     executor = executor or tools.call_tool
+-    used: list[str] = []
++    used: list[dict] = []
+ 
+     scope = llm.request_scope(str(member_id)) if isinstance(llm, GeminiLLM) else nullcontext()
+     with scope:
+@@ -133,12 +139,14 @@ def run_chat(member_id, message, history=(), *, llm=None, executor=None) -> Chat
+                 return ChatResult(turn.text.strip() or FALLBACK, used)
+             outs = []
+             for c in turn.calls:
+-                used.append(c.name)
++                started = time.monotonic()
+                 try:
+                     out = executor(c.name, c.args, member_id)
+                 except Exception as e:  # noqa: BLE001
+                     log.exception("Tool %s lỗi", c.name)
+                     out = {"error": f"Lỗi khi tra cứu: {type(e).__name__}"}
++                used.append({"name": c.name, "arguments": dict(c.args or {}),
++                             "latency_ms": int((time.monotonic() - started) * 1000)})
+                 outs.append(_dump(out))
+             contents += llm.tool_results(turn, outs)
+     return ChatResult(FALLBACK, used)
+diff --git a/apps/ai/app/chatbot/tools.py b/apps/ai/app/chatbot/tools.py
+index a963bb4..2bf0ca8 100644
+--- a/apps/ai/app/chatbot/tools.py
++++ b/apps/ai/app/chatbot/tools.py
+@@ -28,23 +28,27 @@ def _schema(name: str, description: str, properties: dict | None = None) -> dict
+ 
+ 
+ TOOL_SCHEMAS: list[dict] = [
+-    _schema("get_my_active_packages",
++    _schema("get_my_packages",
+             "Lấy gói tập hiện tại (active) và gói nối tiếp/chưa thanh toán (pending) của hội viên đang trò chuyện: "
+             "tên gói, loại (duration = theo thời hạn, sessions = theo số buổi), ngày bắt đầu/kết thúc, "
+             "số buổi còn lại và số buổi đang giữ chỗ."),
+-    _schema("get_available_classes",
++    _schema("get_class_schedule",
+             "Tra cứu lịch các lớp học SẮP diễn ra còn mở, kèm giờ (giờ Việt Nam), huấn luyện viên và số chỗ trống. "
+-            "Dùng date_from/date_to (YYYY-MM-DD, giờ Việt Nam) khi hội viên hỏi hôm nay/ngày mai/tuần này; "
++            "Dùng from_date/to_date (YYYY-MM-DD, giờ Việt Nam) khi hội viên hỏi hôm nay/ngày mai/tuần này; "
+             "bỏ trống thì lấy 7 ngày tới.",
+-            {"date_from": {"type": "string", "description": "Ngày bắt đầu, YYYY-MM-DD"},
+-             "date_to": {"type": "string", "description": "Ngày kết thúc (gồm cả ngày này), YYYY-MM-DD"}}),
++            {"from_date": {"type": "string", "description": "Ngày bắt đầu, YYYY-MM-DD"},
++             "to_date": {"type": "string", "description": "Ngày kết thúc (gồm cả ngày này), YYYY-MM-DD"}}),
+     _schema("get_my_bookings",
+             "Lấy lượt đặt lớp của hội viên. status: confirmed = sắp tới, completed = đã hoàn thành, "
+             "no_show = vắng mặt, cancelled = đã hủy, waiting = đang trong danh sách chờ. Bỏ trống = lịch sử gần đây.",
+-            {"status": {"type": "string", "enum": BOOKING_STATUSES}}),
+-    _schema("get_my_checkin_history",
++            {"status": {"type": "string", "enum": BOOKING_STATUSES},
++             "from_date": {"type": "string", "description": "Lớp học từ ngày, YYYY-MM-DD"},
++             "to_date": {"type": "string", "description": "Lớp học đến hết ngày, YYYY-MM-DD"}}),
++    _schema("get_my_checkins",
+             "Lấy lịch sử check-in/điểm danh của hội viên (tên lớp, giờ học, thời điểm check-in, phương thức qr/manual).",
+-            {"limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Số bản ghi mới nhất, mặc định 10"}}),
++            {"from_date": {"type": "string", "description": "Lớp học từ ngày, YYYY-MM-DD"},
++             "to_date": {"type": "string", "description": "Lớp học đến hết ngày, YYYY-MM-DD"},
++             "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Số bản ghi mới nhất, mặc định 10"}}),
+ ]
+ 
+ 
+@@ -52,9 +56,9 @@ def _no_args(_: Mapping) -> dict:
+     return {}
+ 
+ 
+-def _classes_args(a: Mapping) -> dict:
++def _date_args(a: Mapping) -> dict:
+     out = {}
+-    for src, dst in (("date_from", "dateFrom"), ("date_to", "dateTo")):
++    for src, dst in (("from_date", "dateFrom"), ("to_date", "dateTo")):
+         v = a.get(src)
+         if isinstance(v, str) and DATE_RE.match(v):
+             out[dst] = v
+@@ -63,14 +67,15 @@ def _classes_args(a: Mapping) -> dict:
+ 
+ def _bookings_args(a: Mapping) -> dict:
+     v = a.get("status")
+-    return {"status": v} if v in BOOKING_STATUSES else {}
++    return {**_date_args(a), **({"status": v} if v in BOOKING_STATUSES else {})}
+ 
+ 
+ def _checkin_args(a: Mapping) -> dict:
+     v = a.get("limit")
++    out = _date_args(a)
+     if isinstance(v, int) and not isinstance(v, bool):
+-        return {"limit": max(1, min(20, v))}
+-    return {}
++        out["limit"] = max(1, min(20, v))
++    return out
+ 
+ 
+ @dataclass(frozen=True)
+@@ -80,10 +85,10 @@ class _Tool:
+ 
+ 
+ _TOOLS: dict[str, _Tool] = {
+-    "get_my_active_packages": _Tool("packages", _no_args),
+-    "get_available_classes": _Tool("classes", _classes_args),
++    "get_my_packages": _Tool("packages", _no_args),
++    "get_class_schedule": _Tool("classes", _date_args),
+     "get_my_bookings": _Tool("bookings", _bookings_args),
+-    "get_my_checkin_history": _Tool("checkins", _checkin_args),
++    "get_my_checkins": _Tool("checkins", _checkin_args),
+ }
+ 
+ 
+diff --git a/apps/ai/app/main.py b/apps/ai/app/main.py
+index c238219..55e33f9 100644
+--- a/apps/ai/app/main.py
++++ b/apps/ai/app/main.py
+@@ -36,7 +36,7 @@ def chat(body: ChatIn):
+     except orchestrator.LLMUnavailable as e:
+         log.warning("LLM không khả dụng: %s", e)
+         raise HTTPException(status_code=503, detail="Dịch vụ LLM không khả dụng")
+-    return {"reply": res.reply, "tools_used": res.tools_used}
++    return {"reply": res.reply, "tools_used": res.tool_calls}
+     
+ @app.get("/health")
+ def health():
+diff --git a/apps/ai/tests/test_chatbot.py b/apps/ai/tests/test_chatbot.py
+index 0c2df7e..4c4d000 100644
+--- a/apps/ai/tests/test_chatbot.py
++++ b/apps/ai/tests/test_chatbot.py
+@@ -79,9 +79,9 @@ def test_call_tool_uses_authenticated_member_and_drops_llm_args():
+ 
+ def test_call_tool_validates_args_and_errors():
+     http = FakeHttp()
+-    tools.call_tool("get_available_classes", {"date_from": "2026-12-05'; DROP", "date_to": "2026-12-06"}, ME, http=http)
++    tools.call_tool("get_class_schedule", {"from_date": "2026-12-05'; DROP", "to_date": "2026-12-06"}, ME, http=http)
+     assert http.last["params"] == {"dateTo": "2026-12-06"}
+-    tools.call_tool("get_my_checkin_history", {"limit": 999}, ME, http=http)
++    tools.call_tool("get_my_checkins", {"limit": 999}, ME, http=http)
+     assert http.last["params"] == {"limit": 20}
+     assert "error" in tools.call_tool("delete_booking", {}, ME, http=http)  # KT-58: không có tool ghi
+     assert "error" in tools.call_tool("get_my_bookings", {}, "not-a-uuid", http=http)
+diff --git a/apps/api/package.json b/apps/api/package.json
+index 1b49ef3..b2a78a3 100644
+--- a/apps/api/package.json
++++ b/apps/api/package.json
+@@ -25,7 +25,8 @@
+     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
+     "tool:shift": "ts-node src/tools/shift-class.ts",
+     "tool:expire-package": "ts-node src/tools/expire-package.ts",
+-    "tool:set-risk": "ts-node src/tools/set-risk.ts"
++    "tool:set-risk": "ts-node src/tools/set-risk.ts",
++    "tool:experiment": "ts-node src/tools/experiment.ts"
+   },
+   "dependencies": {
+     "@nestjs/common": "^12.0.1",
+diff --git a/apps/api/src/app.module.ts b/apps/api/src/app.module.ts
+index 38da05d..36b19a5 100644
+--- a/apps/api/src/app.module.ts
++++ b/apps/api/src/app.module.ts
+@@ -18,9 +18,11 @@ import { NoshowModule } from './noshow/noshow.module';
+ import { NotificationsModule } from './notifications/notifications.module';
+ import { PackagesModule } from './packages/packages.module';
+ import { PaymentsModule } from './payments/payments.module';
++import { PublicModule } from './public/public.module';
+ import { SchedulerModule } from './scheduler/scheduler.module';
+ import { SettingsModule } from './settings/settings.module';
+ import { TrainersModule } from './trainers/trainers.module';
++import { TrainingModule } from './training/training.module';
+ import { UsersModule } from './users/users.module';
+ import { WaitlistModule } from './waitlist/waitlist.module';
+ 
+@@ -37,7 +39,7 @@ import { WaitlistModule } from './waitlist/waitlist.module';
+     }),
+     CommonModule, AuthModule, UsersModule, MembersModule, TrainersModule, PackagesModule,
+     ClassesModule, BookingsModule, WaitlistModule, CheckinModule, PaymentsModule, NoshowModule,
+-    ChatbotModule, DashboardModule, AuditModule, NotificationsModule, SchedulerModule, SettingsModule,
++    ChatbotModule, DashboardModule, AuditModule, NotificationsModule, SchedulerModule, SettingsModule, PublicModule, TrainingModule,
+   ],
+   providers: [
+     { provide: APP_GUARD, useClass: JwtAuthGuard }, // 1. phải đăng nhập (trừ @Public)
+diff --git a/apps/api/src/audit/audit.controller.ts b/apps/api/src/audit/audit.controller.ts
+index 06cc2fd..72a4096 100644
+--- a/apps/api/src/audit/audit.controller.ts
++++ b/apps/api/src/audit/audit.controller.ts
+@@ -7,7 +7,7 @@ import { AuditService } from './audit.service';
+ 
+ @ApiTags('Audit') @ApiBearerAuth()
+ @Roles(Role.ADMIN)
+-@Controller('audit')
++@Controller(['audit', 'audit-logs'])
+ export class AuditController {
+   constructor(private svc: AuditService) {}
+ 
+diff --git a/apps/api/src/auth/auth.controller.ts b/apps/api/src/auth/auth.controller.ts
+index 59393e2..1b3a171 100644
+--- a/apps/api/src/auth/auth.controller.ts
++++ b/apps/api/src/auth/auth.controller.ts
+@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
+ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+ import type { AuthUser } from '../common/decorators';
+ import { CurrentUser, Public } from '../common/decorators';
+-import { ChangePasswordDto, LoginDto, RefreshDto } from './auth.dto';
++import { ChangePasswordDto, ForgotPasswordDto, LoginDto, RefreshDto, ResetPasswordDto } from './auth.dto';
+ import { AuthService } from './auth.service';
+ 
+ @ApiTags('Auth')
+@@ -20,6 +20,12 @@ export class AuthController {
+   @Public() @Post('logout') @HttpCode(204)
+   logout(@Body() d: RefreshDto) { return this.auth.logout(d.refreshToken); }
+ 
++  @Public() @Post('forgot-password') @HttpCode(204)
++  forgot(@Body() d: ForgotPasswordDto) { return this.auth.forgotPassword(d.email); }
++
++  @Public() @Post('reset-password') @HttpCode(204)
++  reset(@Body() d: ResetPasswordDto) { return this.auth.resetPassword(d.token, d.newPassword); }
++
+   @Post('change-password') @HttpCode(204)
+   changePassword(@CurrentUser() u: AuthUser, @Body() d: ChangePasswordDto) {
+     return this.auth.changePassword(u.id, d.currentPassword, d.newPassword);
+diff --git a/apps/api/src/auth/auth.dto.ts b/apps/api/src/auth/auth.dto.ts
+index 5a54116..3c0f112 100644
+--- a/apps/api/src/auth/auth.dto.ts
++++ b/apps/api/src/auth/auth.dto.ts
+@@ -7,6 +7,13 @@ export class LoginDto {
+ export class RefreshDto {
+   @IsString() refreshToken: string;
+ }
++export class ForgotPasswordDto {
++  @IsEmail() email: string;
++}
++export class ResetPasswordDto {
++  @IsString() token: string;
++  @IsString() @MinLength(8) newPassword: string;
++}
+ export class ChangePasswordDto {
+   @IsString() currentPassword: string;
+   @IsString() @MinLength(8) newPassword: string;
+diff --git a/apps/api/src/auth/auth.module.ts b/apps/api/src/auth/auth.module.ts
+index b3d2e84..3addff1 100644
+--- a/apps/api/src/auth/auth.module.ts
++++ b/apps/api/src/auth/auth.module.ts
+@@ -6,11 +6,12 @@ import { RefreshToken } from '../entities/refresh-token.entity';
+ import { User } from '../entities/user.entity';
+ import { AuthController } from './auth.controller';
+ import { AuthService } from './auth.service';
++import { MailService } from './mail.service';
+ import { JwtStrategy } from './jwt.strategy';
+ 
+ @Module({
+   imports: [TypeOrmModule.forFeature([User, RefreshToken]), PassportModule, JwtModule.register({})],
+   controllers: [AuthController],
+-  providers: [AuthService, JwtStrategy],
++  providers: [AuthService, JwtStrategy, MailService],
+ })
+ export class AuthModule {}
+\ No newline at end of file
+diff --git a/apps/api/src/auth/auth.service.ts b/apps/api/src/auth/auth.service.ts
+index e329a50..551fdbb 100644
+--- a/apps/api/src/auth/auth.service.ts
++++ b/apps/api/src/auth/auth.service.ts
+@@ -1,8 +1,10 @@
++import { MailService } from './mail.service';
+ import { BadRequestException, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+ import { JwtService } from '@nestjs/jwt';
+ import { InjectRepository } from '@nestjs/typeorm';
+ import * as bcrypt from 'bcryptjs';
++import { isUUID } from 'class-validator';
+ import { createHash, randomUUID } from 'crypto';
+ import { IsNull, Repository } from 'typeorm';
+ import { UserStatus } from '../entities/enums';
+@@ -18,6 +20,7 @@ export class AuthService {
+     @InjectRepository(RefreshToken) private tokens: Repository<RefreshToken>,
+     private jwt: JwtService,
+     private cfg: ConfigService,
++    private mail: MailService,
+   ) {}
+ 
+   async login(email: string, password: string) {
+@@ -64,6 +67,30 @@ export class AuthService {
+     await this.revokeAll(userId); // đổi mật khẩu thì đăng xuất mọi thiết bị
+   }
+ 
++  /** Luôn trả 204 để không lộ email nào đã đăng ký */
++  async forgotPassword(email: string) {
++    const user = await this.users.findOneBy({ email: email.toLowerCase() });
++    if (!user || user.status !== UserStatus.ACTIVE) return;
++    const token = await this.jwt.signAsync({ sub: user.id }, { secret: this.resetSecret(user), expiresIn: '15m' });
++    await this.mail.sendPasswordReset(user.email, token);
++  }
++
++  async resetPassword(token: string, newPassword: string) {
++    const invalid = new BadRequestException('Liên kết đặt lại không hợp lệ hoặc đã hết hạn');
++    const sub = (this.jwt.decode(token) as { sub?: string } | null)?.sub;
++    const user = sub && isUUID(sub) ? await this.users.findOneBy({ id: sub }) : null;
++    if (!user || user.status !== UserStatus.ACTIVE) throw invalid;
++    try { await this.jwt.verifyAsync(token, { secret: this.resetSecret(user) }); } catch { throw invalid; }
++    user.passwordHash = await bcrypt.hash(newPassword, 10);
++    await this.users.save(user);
++    await this.revokeAll(user.id);
++  }
++
++  // Khóa ký gồm cả hash mật khẩu hiện tại: đổi mật khẩu xong thì token tự vô hiệu (dùng một lần), khỏi cần bảng mới
++  private resetSecret(user: User) {
++    return `${this.cfg.getOrThrow('JWT_REFRESH_SECRET')}:reset:${user.passwordHash}`;
++  }
++
+   private revokeAll(userId: string) {
+     return this.tokens.update({ userId, revokedAt: IsNull() }, { revokedAt: new Date() });
+   }
+diff --git a/apps/api/src/auth/mail.service.ts b/apps/api/src/auth/mail.service.ts
+new file mode 100644
+index 0000000..a46f905
+--- /dev/null
++++ b/apps/api/src/auth/mail.service.ts
+@@ -0,0 +1,18 @@
++import { Injectable, Logger } from '@nestjs/common';
++import { ConfigService } from '@nestjs/config';
++
++/** Chưa tích hợp SMTP: môi trường dev in liên kết ra log. Muốn gửi mail thật chỉ cần thay thân hàm này. */
++@Injectable()
++export class MailService {
++  private readonly log = new Logger(MailService.name);
++  constructor(private cfg: ConfigService) {}
++
++  async sendPasswordReset(email: string, token: string) {
++    if (this.cfg.get('NODE_ENV') === 'production') {
++      this.log.error('Chưa cấu hình dịch vụ gửi email');
++      return;
++    }
++    const web = this.cfg.get('WEB_URL', 'http://localhost:5173');
++    this.log.log(`Đặt lại mật khẩu cho ${email}: ${web}/reset-password?token=${token}`);
++  }
++}
+diff --git a/apps/api/src/bookings/bookings.service.ts b/apps/api/src/bookings/bookings.service.ts
+index de3946c..74dab20 100644
+--- a/apps/api/src/bookings/bookings.service.ts
++++ b/apps/api/src/bookings/bookings.service.ts
+@@ -16,16 +16,20 @@ import { MemberProfile } from '../entities/member-profile.entity';
+ import { Notification } from '../entities/notification.entity';
+ import { User } from '../entities/user.entity';
+ import { WaitlistEntry } from '../entities/waitlist-entry.entity';
++import { NoshowService } from '../noshow/noshow.service';
+ import { notify } from '../notifications/notify';
+ import { SettingsService } from '../settings/settings.service';
+ import { ListBookingsQuery } from './bookings.dto';
++import { BookingStrategy, reserveSeat } from './reservation';
+ 
+ // pending_count chỉ đếm với gói theo số buổi (I2); gói theo thời hạn (sessions_remaining IS NULL) giữ nguyên
+ const INC_PENDING = 'pending_count + CASE WHEN sessions_remaining IS NULL THEN 0 ELSE 1 END';
+ 
+ @Injectable()
+ export class BookingsService {
+-  constructor(private ds: DataSource, private settings: SettingsService) {}
++  private readonly strategy = (process.env.BOOKING_STRATEGY ?? 'p2') as BookingStrategy;
++
++  constructor(private ds: DataSource, private settings: SettingsService, private noshow: NoshowService) {}
+ 
+   /**
+    * UC-05: đặt lớp (phương án P2). Mọi kiểm tra BR2 nằm trong MỘT transaction.
+@@ -34,7 +38,7 @@ export class BookingsService {
+    */
+   async book(classId: string, me: AuthUser) {
+     try {
+-      return await this.ds.transaction(async (m) => {
++      const result = await this.ds.transaction(async (m) => {
+         const cls = await m.findOneBy(GymClass, { id: classId });
+         if (!cls) throw new NotFoundException('Không tìm thấy lớp');
+         if (cls.status !== ClassStatus.SCHEDULED) throw this.rule('class_not_open', 'Lớp đã bị hủy hoặc đã kết thúc');
+@@ -53,21 +57,10 @@ export class BookingsService {
+           throw this.rule('already_booked', 'Bạn đã đặt lớp này');
+         }
+ 
+-        // BR2(e), bất biến (I1): P2
+-        const c = await m.createQueryBuilder().update(GymClass)
+-          .set({ confirmedCount: () => 'confirmed_count + 1' })
+-          .where('id = :id AND status = :st AND start_time > NOW() AND confirmed_count < capacity',
+-            { id: classId, st: ClassStatus.SCHEDULED })
+-          .execute();
+-        if (!c.affected) throw await this.explainClassRejection(m, classId);
+-
+-        // BR2(f), bất biến (I2): P2. Đồng thời chốt "gói còn active" (chặn đặt chỗ bằng gói vừa bị hoàn tiền)
+-        const p = await m.createQueryBuilder().update(MemberPackage)
+-          .set({ pendingCount: () => INC_PENDING })
+-          .where('id = :id AND status = :st AND (sessions_remaining IS NULL OR pending_count < sessions_remaining)',
+-            { id: pkg.id, st: MemberPackageStatus.ACTIVE })
+-          .execute();
+-        if (!p.affected) { // throw trong transaction => bộ đếm lớp ở trên được rollback
++        // BR2(e), (f): giữ chỗ trong lớp và buổi trong gói, bảo vệ (I1), (I2)
++        const rejected = await reserveSeat(m, this.strategy, classId, pkg.id);
++        if (rejected === 'class') throw await this.explainClassRejection(m, classId);
++        if (rejected === 'package') { // throw trong transaction => bộ đếm lớp được rollback
+           const now = await m.findOneBy(MemberPackage, { id: pkg.id });
+           if (!now || now.status !== MemberPackageStatus.ACTIVE) throw this.rule('no_active_package', 'Gói tập không còn hoạt động');
+           throw this.rule('sessions_exhausted', 'Gói đã giữ chỗ hết số buổi còn lại');
+@@ -84,6 +77,8 @@ export class BookingsService {
+           spotsLeft: after.capacity - after.confirmedCount,
+         };
+       });
++      this.noshow.onBookingCreated(result.id); // FR-32: chạy nền, sau khi đã commit
++      return result;
+     } catch (e: any) {
+       // hai yêu cầu cùng (hội viên, lớp) chạy đồng thời: unique index chặn, transaction đã rollback
+       if ((e?.code ?? e?.driverError?.code) === '23505') throw this.rule('already_booked', 'Bạn đã đặt lớp này');
+@@ -96,8 +91,10 @@ export class BookingsService {
+    * Khóa dòng lớp TRƯỚC rồi giữ đến hết transaction: chỗ vừa nhả không bao giờ lộ ra cho người đặt mới
+    * khi còn người chờ (không chen hàng).
+    */
+-  cancel(id: string, me: AuthUser) {
+-    return this.ds.transaction(async (m) => {
++  async cancel(id: string, me: AuthUser) {
++    // đọc tham số TRƯỚC khi mở transaction: xin thêm connection trong lúc giữ khóa sẽ làm cạn pool (treo API)
++    const cutoff = await this.settings.getNumber('cancel_cutoff_minutes');
++    const { promotedIds, ...result } = await this.ds.transaction(async (m) => {
+       const b = await m.findOneBy(Booking, { id });
+       if (!b) throw new NotFoundException('Không tìm thấy lượt đặt');
+       if (me.role === Role.MEMBER && b.memberId !== me.id) throw new ForbiddenException('Không đủ quyền truy cập');
+@@ -109,7 +106,6 @@ export class BookingsService {
+       // BR4: chỉ hội viên bị giới hạn hạn hủy; Quản lý hủy thay thì không.
+       // BR10: lượt đặt đã nhận thông báo đổi lịch/đổi HLV thì hội viên được hủy bất kể hạn hủy.
+       if (me.role === Role.MEMBER) {
+-        const cutoff = await this.settings.getNumber('cancel_cutoff_minutes');
+         const rescheduled = await m.existsBy(Notification, {
+           userId: b.memberId, bookingId: b.id, type: NotificationType.CLASS_RESCHEDULED,
+         });
+@@ -132,9 +128,12 @@ export class BookingsService {
+       if (!r.affected) throw this.rule('not_confirmed', 'Lượt đặt không còn ở trạng thái đã xác nhận');
+ 
+       await this.release(m, b); // BR3: giải phóng chỗ trong lớp và buổi đang giữ trong gói
+-      const promoted = await this.promoteWaitlist(m, cls); // BR5
+-      return { id, status: BookingStatus.CANCELLED, promoted };
++      const promotedIds = await this.promoteWaitlist(m, cls, 1); // BR5
++      return { id, status: BookingStatus.CANCELLED, promoted: promotedIds.length > 0, promotedIds };
+     });
++    this.noshow.onBookingCancelled(id);
++    promotedIds.forEach((bookingId) => this.noshow.onBookingCreated(bookingId));
++    return result;
+   }
+ 
+   /** UC-09: mã QR của lượt đặt (nội dung = QR_PREFIX + bookingId) */
+@@ -184,32 +183,35 @@ export class BookingsService {
+   }
+ 
+   /**
+-   * BR5: đôn người chờ sớm nhất (FIFO) mà còn đủ điều kiện BR2. Mỗi người được thử trong một SAVEPOINT:
++   * BR5: đôn tối đa `seats` người (gọi trong transaction đang giữ khóa dòng lớp).
++   * Đôn người chờ sớm nhất (FIFO) mà còn đủ điều kiện BR2. Mỗi người được thử trong một SAVEPOINT:
+    * không đủ điều kiện thì rollback về savepoint rồi xét người kế tiếp. Người bị bỏ qua vẫn giữ nguyên chỗ trong hàng.
+    */
+-  private async promoteWaitlist(m: EntityManager, cls: GymClass): Promise<boolean> {
++  async promoteWaitlist(m: EntityManager, cls: GymClass, seats: number): Promise<string[]> {
++    const promoted: string[] = [];
+     const waiting = await m.find(WaitlistEntry, {
+       where: { classId: cls.id, status: WaitlistStatus.WAITING },
+       order: { createdAt: 'ASC', id: 'ASC' },
+     });
+     for (const w of waiting) {
++      if (promoted.length >= seats) break;
+       await m.query('SAVEPOINT promote_try');
+-      let res: 'promoted' | 'skip' | 'full';
++      let res: { bookingId: string } | 'skip' | 'full';
+       try {
+         res = await this.tryPromote(m, w, cls);
+       } catch (e: any) {
+         if ((e?.code ?? e?.driverError?.code) !== '23505') throw e; // chỉ nuốt lỗi trùng khóa
+         res = 'skip';
+       }
+-      if (res !== 'promoted') await m.query('ROLLBACK TO SAVEPOINT promote_try');
++      if (typeof res === 'string') await m.query('ROLLBACK TO SAVEPOINT promote_try');
+       await m.query('RELEASE SAVEPOINT promote_try');
+-      if (res === 'promoted') return true;
+-      if (res === 'full') return false;
++      if (res === 'full') break;
++      if (typeof res !== 'string') promoted.push(res.bookingId);
+     }
+-    return false;
++    return promoted;
+   }
+ 
+-  private async tryPromote(m: EntityManager, w: WaitlistEntry, cls: GymClass): Promise<'promoted' | 'skip' | 'full'> {
++  private async tryPromote(m: EntityManager, w: WaitlistEntry, cls: GymClass): Promise<{ bookingId: string } | 'skip' | 'full'> {
+     // BR2(a): tài khoản còn hoạt động
+     if (!(await m.existsBy(User, { id: w.memberId, status: UserStatus.ACTIVE }))) return 'skip';
+     // BR2(b): gói đang hoạt động và còn hiệu lực vào ngày diễn ra lớp
+@@ -246,7 +248,7 @@ export class BookingsService {
+       title: 'Bạn đã được đôn vào lớp',
+       message: `Lớp "${cls.title}" lúc ${fmtVN(cls.startTime)} vừa có chỗ, bạn đã được đặt chỗ.`,
+     });
+-    return 'promoted';
++    return { bookingId: nb.id };
+   }
+ 
+   private async explainClassRejection(m: EntityManager, classId: string) {
+diff --git a/apps/api/src/bookings/reservation.ts b/apps/api/src/bookings/reservation.ts
+new file mode 100644
+index 0000000..7b3d1fa
+--- /dev/null
++++ b/apps/api/src/bookings/reservation.ts
+@@ -0,0 +1,50 @@
++import { EntityManager } from 'typeorm';
++import { ClassStatus, MemberPackageStatus } from '../entities/enums';
++import { GymClass } from '../entities/gym-class.entity';
++import { MemberPackage } from '../entities/member-package.entity';
++
++/**
++ * Ba phương án kiểm soát truy cập đồng thời (thực nghiệm TC1). Hệ thống vận hành dùng p2.
++ * p0/p1 chỉ bật bằng biến môi trường BOOKING_STRATEGY khi đo; p0 CỐ Ý sai.
++ */
++export type BookingStrategy = 'p0' | 'p1' | 'p2';
++export type Rejection = 'class' | 'package' | null;
++
++// pending_count chỉ đếm với gói theo số buổi (I2)
++const INC_PENDING = 'pending_count + CASE WHEN sessions_remaining IS NULL THEN 0 ELSE 1 END';
++
++export function reserveSeat(m: EntityManager, strategy: BookingStrategy, classId: string, packageId: string) {
++  return strategy === 'p2' ? atomicUpdate(m, classId, packageId) : readThenWrite(m, classId, packageId, strategy === 'p1');
++}
++
++/** P2: điều kiện nằm ngay trong WHERE của câu UPDATE */
++async function atomicUpdate(m: EntityManager, classId: string, packageId: string): Promise<Rejection> {
++  const c = await m.createQueryBuilder().update(GymClass)
++    .set({ confirmedCount: () => 'confirmed_count + 1' })
++    .where('id = :id AND status = :st AND start_time > NOW() AND confirmed_count < capacity',
++      { id: classId, st: ClassStatus.SCHEDULED })
++    .execute();
++  if (!c.affected) return 'class';
++  const p = await m.createQueryBuilder().update(MemberPackage)
++    .set({ pendingCount: () => INC_PENDING })
++    .where('id = :id AND status = :st AND (sessions_remaining IS NULL OR pending_count < sessions_remaining)',
++      { id: packageId, st: MemberPackageStatus.ACTIVE })
++    .execute();
++  return p.affected ? null : 'package';
++}
++
++/** P1 (lock = true): SELECT ... FOR UPDATE theo thứ tự lớp -> gói. P0 (lock = false): không khóa gì */
++async function readThenWrite(m: EntityManager, classId: string, packageId: string, lock: boolean): Promise<Rejection> {
++  const opts = lock ? { lock: { mode: 'pessimistic_write' as const } } : {};
++  const cls = await m.findOne(GymClass, { where: { id: classId }, ...opts });
++  if (!cls || cls.status !== ClassStatus.SCHEDULED || cls.confirmedCount >= cls.capacity) return 'class';
++  const pkg = await m.findOne(MemberPackage, { where: { id: packageId }, ...opts });
++  const bySessions = pkg?.sessionsRemaining != null;
++  if (!pkg || pkg.status !== MemberPackageStatus.ACTIVE || (bySessions && pkg.pendingCount >= pkg.sessionsRemaining!)) {
++    return 'package';
++  }
++  // ghi giá trị tính ở tầng ứng dụng: chỉ an toàn khi đang giữ khóa
++  await m.update(GymClass, classId, { confirmedCount: cls.confirmedCount + 1 });
++  if (bySessions) await m.update(MemberPackage, packageId, { pendingCount: pkg.pendingCount + 1 });
++  return null;
++}
+diff --git a/apps/api/src/chatbot/chatbot.controller.ts b/apps/api/src/chatbot/chatbot.controller.ts
+index 74c6dd2..b37d22d 100644
+--- a/apps/api/src/chatbot/chatbot.controller.ts
++++ b/apps/api/src/chatbot/chatbot.controller.ts
+@@ -1,4 +1,4 @@
+-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
++import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+ import type { AuthUser } from '../common/decorators';
+ import { CurrentUser, Roles } from '../common/decorators';
+@@ -17,5 +17,13 @@ export class ChatbotController {
+   list(@CurrentUser() me: AuthUser, @Query() q: ListChatQuery) { return this.svc.history(me, q.limit); }
+ 
+   @Post('messages')
+-  send(@CurrentUser() me: AuthUser, @Body() d: SendMessageDto) { return this.svc.send(me, d.content); }
++  send(@CurrentUser() me: AuthUser, @Body() d: SendMessageDto) { return this.svc.send(me, d.content, d.sessionId); }
++
++  @Get('sessions')
++  sessions(@CurrentUser() me: AuthUser) { return this.svc.sessions(me); }
++
++  @Get('sessions/:sessionId/messages')
++  sessionMessages(@Param('sessionId', ParseUUIDPipe) sessionId: string, @CurrentUser() me: AuthUser) {
++    return this.svc.sessionMessages(me, sessionId);
++  }
+ }
+diff --git a/apps/api/src/chatbot/chatbot.dto.ts b/apps/api/src/chatbot/chatbot.dto.ts
+index 8f054f1..e7268e5 100644
+--- a/apps/api/src/chatbot/chatbot.dto.ts
++++ b/apps/api/src/chatbot/chatbot.dto.ts
+@@ -1,13 +1,14 @@
+ import { Transform, Type } from 'class-transformer';
+-import { IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
++import { IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
+ 
+ const DATE = /^\d{4}-\d{2}-\d{2}$/;
+ export const BOOKING_FILTERS = ['confirmed', 'completed', 'no_show', 'cancelled', 'waiting'] as const;
+ export type BookingFilter = (typeof BOOKING_FILTERS)[number];
+ 
+ export class SendMessageDto {
+-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
++  @Transform(({ value }) => (typeof value === 'string' ? value.normalize('NFC').trim() : value))
+   @IsString() @IsNotEmpty() @MaxLength(1000) content: string;
++  @IsOptional() @IsUUID() sessionId?: string; // bỏ trống = phiên mới
+ }
+ export class ListChatQuery {
+   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
+@@ -20,7 +21,11 @@ export class InternalClassesQuery {
+ }
+ export class InternalBookingsQuery {
+   @IsOptional() @IsIn([...BOOKING_FILTERS]) status?: BookingFilter;
++  @IsOptional() @Matches(DATE) dateFrom?: string;
++  @IsOptional() @Matches(DATE) dateTo?: string;
+ }
+ export class InternalCheckinsQuery {
+   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(20) limit?: number;
++  @IsOptional() @Matches(DATE) dateFrom?: string;
++  @IsOptional() @Matches(DATE) dateTo?: string;
+ }
+diff --git a/apps/api/src/chatbot/chatbot.internal.controller.ts b/apps/api/src/chatbot/chatbot.internal.controller.ts
+index 492e52a..f0bfc6b 100644
+--- a/apps/api/src/chatbot/chatbot.internal.controller.ts
++++ b/apps/api/src/chatbot/chatbot.internal.controller.ts
+@@ -23,8 +23,8 @@ export class ChatbotInternalController {
+   classes(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalClassesQuery) { return this.svc.classesList(id, q); }
+ 
+   @Get('bookings')
+-  bookings(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalBookingsQuery) { return this.svc.bookingsList(id, q.status); }
++  bookings(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalBookingsQuery) { return this.svc.bookingsList(id, q); }
+ 
+   @Get('checkins')
+-  checkins(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalCheckinsQuery) { return this.svc.checkins(id, q.limit); }
++  checkins(@Param('memberId', ParseUUIDPipe) id: string, @Query() q: InternalCheckinsQuery) { return this.svc.checkins(id, q); }
+ }
+diff --git a/apps/api/src/chatbot/chatbot.read.service.ts b/apps/api/src/chatbot/chatbot.read.service.ts
+index cb13cde..0c0dc7e 100644
+--- a/apps/api/src/chatbot/chatbot.read.service.ts
++++ b/apps/api/src/chatbot/chatbot.read.service.ts
+@@ -2,17 +2,23 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException
+ import { DataSource, In } from 'typeorm';
+ import { BookingsService } from '../bookings/bookings.service';
+ import { ClassesService } from '../classes/classes.service';
+-import { addDays, fmtVN } from '../common/date';
++import { addDays, fmtVN, toVN } from '../common/date';
+ import { BookingStatus, MemberPackageStatus, PaymentStatus, Role, UserStatus } from '../entities/enums';
+ import { CheckIn } from '../entities/check-in.entity';
+ import { MemberProfile } from '../entities/member-profile.entity';
+ import { Payment } from '../entities/payment.entity';
+ import { MembersService } from '../members/members.service';
+ import { WaitlistService } from '../waitlist/waitlist.service';
+-import { BookingFilter, InternalClassesQuery } from './chatbot.dto';
++import { InternalBookingsQuery, InternalCheckinsQuery, InternalClassesQuery } from './chatbot.dto';
+ 
+ const MAX_RANGE_MS = 31 * 86_400_000;
+ 
++/** Lọc theo ngày học (giờ Việt Nam), hai đầu đều tính */
++const inRange = (d: Date, q: { dateFrom?: string; dateTo?: string }) => {
++  const day = toVN(d).date;
++  return (!q.dateFrom || day >= q.dateFrom) && (!q.dateTo || day <= q.dateTo);
++};
++
+ /**
+  * Các truy vấn CHỈ ĐỌC cho chatbot (BR15). Mọi hàm nhận memberId do dịch vụ AI giữ từ request đã xác thực,
+  * không bao giờ lấy từ nội dung câu hỏi. Tái sử dụng service nghiệp vụ sẵn có và rút gọn kết quả cho LLM
+@@ -77,12 +83,13 @@ export class ChatbotReadService {
+     };
+   }
+ 
+-  async bookingsList(memberId: string, status?: BookingFilter) {
++  async bookingsList(memberId: string, q: InternalBookingsQuery) {
++    const { status } = q;
+     await this.assertActiveMember(memberId);
+     if (status === 'waiting') {
+       const rows: any[] = await this.waitlist.listForMember(memberId);
+       return {
+-        items: rows.map((w) => ({
++        items: rows.filter((w) => inRange(new Date(w.startTime), q)).map((w) => ({
+           status: 'waiting', classTitle: w.title, classStart: fmtVN(new Date(w.startTime)), position: w.position,
+         })),
+       };
+@@ -90,11 +97,11 @@ export class ChatbotReadService {
+     const r = await this.bookings.listForMember(memberId, {
+       status: status as BookingStatus | undefined,
+       upcoming: status === 'confirmed' ? 'true' : undefined, // "sắp tới" = đã xác nhận và lớp chưa diễn ra
+-      page: 1, limit: 20,
++      page: 1, limit: 100,
+     });
+     return {
+       total: r.total,
+-      items: r.items.map((b) => ({
++      items: r.items.filter((b) => inRange(b.class.startTime, q)).slice(0, 20).map((b) => ({
+         status: b.status, classTitle: b.class.title, classStart: fmtVN(b.class.startTime), classEnd: fmtVN(b.class.endTime),
+         classStatus: b.class.status, bookedAt: fmtVN(b.createdAt),
+         cancelledAt: b.cancelledAt ? fmtVN(b.cancelledAt) : null,
+@@ -104,14 +111,14 @@ export class ChatbotReadService {
+     };
+   }
+ 
+-  async checkins(memberId: string, limit = 10) {
++  async checkins(memberId: string, q: InternalCheckinsQuery) {
+     await this.assertActiveMember(memberId);
+     const rows = await this.ds.getRepository(CheckIn).createQueryBuilder('ci')
+       .innerJoinAndSelect('ci.booking', 'b').innerJoinAndSelect('b.gymClass', 'c')
+       .where('b.memberId = :memberId', { memberId })
+-      .orderBy('ci.checkedInAt', 'DESC').take(limit).getMany();
++      .orderBy('ci.checkedInAt', 'DESC').take(100).getMany();
+     return {
+-      items: rows.map((ci) => ({
++      items: rows.filter((ci) => inRange(ci.booking.gymClass.startTime, q)).slice(0, q.limit ?? 10).map((ci) => ({
+         classTitle: ci.booking.gymClass.title, classStart: fmtVN(ci.booking.gymClass.startTime),
+         checkedInAt: fmtVN(ci.checkedInAt), method: ci.method,
+       })),
+diff --git a/apps/api/src/chatbot/chatbot.service.ts b/apps/api/src/chatbot/chatbot.service.ts
+index 58ac562..bcd6d35 100644
+--- a/apps/api/src/chatbot/chatbot.service.ts
++++ b/apps/api/src/chatbot/chatbot.service.ts
+@@ -1,14 +1,15 @@
+-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
++import { Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+ import { DataSource } from 'typeorm';
++import { randomUUID } from 'crypto';
+ import type { AuthUser } from '../common/decorators';
+-import { ChatMessage } from '../entities/chat-message.entity';
++import { ChatMessage, ToolUse } from '../entities/chat-message.entity';
+ import { ChatRole } from '../entities/enums';
+ 
+ const HISTORY_TURNS = 6; // số tin gần nhất gửi kèm cho LLM
+ const UNAVAILABLE = 'Trợ lý chatbot tạm thời không khả dụng, vui lòng thử lại sau';
+ 
+-interface AiReply { reply: string; toolsUsed: string[] }
++interface AiReply { reply: string; toolsUsed: ToolUse[] }
+ 
+ @Injectable()
+ export class ChatbotService {
+@@ -23,14 +24,36 @@ export class ChatbotService {
+     return { items: rows.reverse().map((m) => this.view(m)) };
+   }
+ 
++  /** Danh sách phiên: tiêu đề là câu hỏi đầu tiên, mới hoạt động xếp trước */
++  async sessions(me: AuthUser) {
++    const items = await this.ds.query(
++      `SELECT session_id AS "sessionId",
++              (array_agg(content ORDER BY created_at) FILTER (WHERE role = 'user'))[1] AS title,
++              max(created_at) AS "lastAt"
++       FROM "ChatMessages" WHERE member_id = $1
++       GROUP BY session_id ORDER BY max(created_at) DESC LIMIT 100`, [me.id]);
++    return { items };
++  }
++
++  async sessionMessages(me: AuthUser, sessionId: string) {
++    const rows = await this.ds.getRepository(ChatMessage).find({
++      where: { memberId: me.id, sessionId }, order: { createdAt: 'ASC' },
++    });
++    if (!rows.length) throw new NotFoundException('Không tìm thấy phiên trò chuyện');
++    return { items: rows.map((m) => this.view(m)) };
++  }
++
+   /**
+    * UC-30: lấy vài lượt gần nhất -> hỏi dịch vụ AI -> lưu cả câu hỏi và câu trả lời.
+    * AI lỗi/timeout thì 503 thân thiện và KHÔNG lưu gì (lịch sử không có câu hỏi mồ côi).
+    */
+-  async send(me: AuthUser, content: string) {
+-    const recent = (await this.ds.getRepository(ChatMessage).find({
+-      where: { memberId: me.id }, order: { createdAt: 'DESC' }, take: HISTORY_TURNS,
+-    })).reverse().map((m) => ({ role: m.role, content: m.content }));
++  async send(me: AuthUser, content: string, sessionId?: string) {
++    // lọc kèm memberId: gửi sessionId của người khác cũng không đọc được gì
++    const recent = sessionId ? (await this.ds.getRepository(ChatMessage).find({
++      where: { memberId: me.id, sessionId }, order: { createdAt: 'DESC' }, take: HISTORY_TURNS,
++    })).reverse().map((m) => ({ role: m.role, content: m.content })) : [];
++    if (sessionId && !recent.length) throw new NotFoundException('Không tìm thấy phiên trò chuyện');
++    const session = sessionId ?? randomUUID();
+ 
+     const askedAt = new Date();
+     const ai = await this.askAi(me.id, content, recent);
+@@ -38,13 +61,13 @@ export class ChatbotService {
+ 
+     const [u, a] = await this.ds.transaction(async (m) => [
+       await m.save(ChatMessage, m.create(ChatMessage, {
+-        memberId: me.id, role: ChatRole.USER, content, toolsUsed: null, createdAt: askedAt,
++        memberId: me.id, sessionId: session, role: ChatRole.USER, content, toolsUsed: null, createdAt: askedAt,
+       })),
+       await m.save(ChatMessage, m.create(ChatMessage, {
+-        memberId: me.id, role: ChatRole.ASSISTANT, content: ai.reply, toolsUsed: ai.toolsUsed, createdAt: answeredAt,
++        memberId: me.id, sessionId: session, role: ChatRole.ASSISTANT, content: ai.reply, toolsUsed: ai.toolsUsed, createdAt: answeredAt,
+       })),
+     ]);
+-    return { userMessage: this.view(u), assistantMessage: this.view(a) };
++    return { sessionId: session, userMessage: this.view(u), assistantMessage: this.view(a) };
+   }
+ 
+   private async askAi(memberId: string, message: string, history: { role: string; content: string }[]): Promise<AiReply> {
+@@ -69,7 +92,7 @@ export class ChatbotService {
+     try {
+       const j = (await res.json()) as { reply?: unknown; tools_used?: unknown };
+       if (typeof j.reply !== 'string' || !j.reply.trim()) throw new Error('reply rỗng');
+-      const tools = Array.isArray(j.tools_used) ? j.tools_used.filter((t): t is string => typeof t === 'string') : [];
++      const tools = Array.isArray(j.tools_used) ? (j.tools_used as ToolUse[]).filter((t) => typeof t?.name === 'string') : [];
+       return { reply: j.reply.trim(), toolsUsed: tools };
+     } catch (e) {
+       this.log.error(`AI service returned invalid payload: ${e instanceof Error ? e.message : String(e)}`);
+@@ -78,6 +101,6 @@ export class ChatbotService {
+   }
+ 
+   private view(m: ChatMessage) {
+-    return { id: m.id, role: m.role, content: m.content, toolsUsed: m.toolsUsed, createdAt: m.createdAt };
++    return { id: m.id, sessionId: m.sessionId, role: m.role, content: m.content, toolsUsed: m.toolsUsed, createdAt: m.createdAt };
+   }
+ }
+diff --git a/apps/api/src/checkin/checkin.service.ts b/apps/api/src/checkin/checkin.service.ts
+index 118a89a..fba70a6 100644
+--- a/apps/api/src/checkin/checkin.service.ts
++++ b/apps/api/src/checkin/checkin.service.ts
+@@ -9,6 +9,7 @@ import { BookingStatus, CheckInMethod, Role } from '../entities/enums';
+ import { GymClass } from '../entities/gym-class.entity';
+ import { MemberPackage } from '../entities/member-package.entity';
+ import { User } from '../entities/user.entity';
++import { NoshowService } from '../noshow/noshow.service';
+ import { SchedulerService } from '../scheduler/scheduler.service';
+ import { SettingsService } from '../settings/settings.service';
+ 
+@@ -21,7 +22,7 @@ export interface CheckInResult {
+ @Injectable()
+ export class CheckinService {
+   private readonly log = new Logger(CheckinService.name);
+-  constructor(private ds: DataSource, private settings: SettingsService, private scheduler: SchedulerService) {}
++  constructor(private ds: DataSource, private settings: SettingsService, private scheduler: SchedulerService, private noshow: NoshowService) {}
+ 
+   /** UC-14: check-in bằng mã QR. payload phải đúng là mã QR của chính lượt đặt này */
+   qr(bookingId: string, payload: string, me: AuthUser) {
+@@ -49,6 +50,7 @@ export class CheckinService {
+       await this.scheduler.refreshMemberPackages(res.member.id)
+         .catch((e) => this.log.error(`refreshMemberPackages: ${e?.message}`));
+     }
++    this.noshow.rescoreMember(res.member.id); // lịch sử check-in đổi => điểm rủi ro đổi
+     return res;
+   }
+ 
+diff --git a/apps/api/src/classes/classes.controller.ts b/apps/api/src/classes/classes.controller.ts
+index 747fc34..cab3305 100644
+--- a/apps/api/src/classes/classes.controller.ts
++++ b/apps/api/src/classes/classes.controller.ts
+@@ -31,6 +31,9 @@ export class ClassesController {
+   @Roles(Role.MANAGER, Role.TRAINER) @Get(':id/roster')
+   roster(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() me: AuthUser) { return this.svc.roster(id, me); }
+ 
++  @Roles(Role.MANAGER) @Patch(':id/cancel')
++  cancelPatch(@Param('id', ParseUUIDPipe) id: string) { return this.svc.cancel(id); }
++
+   @Roles(Role.MANAGER) @Post(':id/cancel') @HttpCode(200)
+   cancel(@Param('id', ParseUUIDPipe) id: string) { return this.svc.cancel(id); }
+ }
+\ No newline at end of file
+diff --git a/apps/api/src/classes/classes.module.ts b/apps/api/src/classes/classes.module.ts
+index cd8e537..f920c69 100644
+--- a/apps/api/src/classes/classes.module.ts
++++ b/apps/api/src/classes/classes.module.ts
+@@ -1,10 +1,11 @@
+ import { Module } from '@nestjs/common';
++import { BookingsModule } from '../bookings/bookings.module';
+ import { NoshowModule } from '../noshow/noshow.module';
+ import { ClassesController } from './classes.controller.js';
+ import { ClassesService } from './classes.service.js';
+ 
+ @Module({
+-  imports: [NoshowModule],
++  imports: [NoshowModule, BookingsModule],
+   controllers: [ClassesController],
+   providers: [ClassesService],
+   exports: [ClassesService],
+diff --git a/apps/api/src/classes/classes.service.ts b/apps/api/src/classes/classes.service.ts
+index c4144d1..9800930 100644
+--- a/apps/api/src/classes/classes.service.ts
++++ b/apps/api/src/classes/classes.service.ts
+@@ -4,6 +4,7 @@ import { fmtVN, toVN } from '../common/date';
+ import type { AuthUser } from '../common/decorators';
+ import { ruleError } from '../common/errors';
+ import { releasePackageHold } from '../common/holds';
++import { BookingsService } from '../bookings/bookings.service';
+ import { Booking } from '../entities/booking.entity';
+ import { CheckIn } from '../entities/check-in.entity';
+ import { BookingStatus, ClassStatus, NotificationType, Role, UserStatus, WaitlistStatus } from '../entities/enums';
+@@ -19,7 +20,7 @@ import { CreateClassDto, ListClassesQuery, UpdateClassDto } from './classes.dto'
+ 
+ @Injectable()
+ export class ClassesService {
+-  constructor(private ds: DataSource, private noshow: NoshowService, private settings: SettingsService) {}
++  constructor(private ds: DataSource, private noshow: NoshowService, private settings: SettingsService, private bookings: BookingsService) {}
+ 
+   /** UC-04: lịch lớp. Quản lý thấy mọi trạng thái, vai trò khác chỉ thấy lớp đang lên lịch */
+   async list(q: ListClassesQuery, me: AuthUser) {
+@@ -52,8 +53,9 @@ export class ClassesService {
+   }
+ 
+   /** UC-20 (sửa) và UC-21 (phân công): khóa dòng lớp trước, rồi khóa HLV */
+-  update(id: string, d: UpdateClassDto) {
+-    return this.ds.transaction(async (m) => {
++  async update(id: string, d: UpdateClassDto) {
++    let promotedIds: string[] = [];
++    const view = await this.ds.transaction(async (m) => {
+       const c = await m.findOne(GymClass, { where: { id }, lock: { mode: 'pessimistic_write' } });
+       if (!c) throw new NotFoundException('Không tìm thấy lớp');
+       if (c.status !== ClassStatus.SCHEDULED) throw new ConflictException('Lớp đã bị hủy hoặc đã hoàn thành');
+@@ -86,8 +88,15 @@ export class ClassesService {
+           });
+         }
+       }
++      // BR5: tăng sức chứa cũng mở chỗ trống => đôn người chờ trước khi người khác kịp đặt
++      if (capacity > c.capacity) {
++        const updated = await m.findOneByOrFail(GymClass, { id });
++        promotedIds = await this.bookings.promoteWaitlist(m, updated, capacity - c.confirmedCount);
++      }
+       return this.getView(m, id);
+     });
++    promotedIds.forEach((bookingId) => this.noshow.onBookingCreated(bookingId));
++    return view;
+   }
+ 
+   /**
+diff --git a/apps/api/src/dashboard/dashboard.controller.ts b/apps/api/src/dashboard/dashboard.controller.ts
+index b7a2d66..ca708ed 100644
+--- a/apps/api/src/dashboard/dashboard.controller.ts
++++ b/apps/api/src/dashboard/dashboard.controller.ts
+@@ -11,5 +11,5 @@ import { DashboardService } from './dashboard.service';
+ export class DashboardController {
+   constructor(private svc: DashboardService) {}
+ 
+-  @Get() get(@Query() q: DashboardQuery) { return this.svc.get(q); }
++  @Get(['', 'summary']) get(@Query() q: DashboardQuery) { return this.svc.get(q); }
+ }
+\ No newline at end of file
+diff --git a/apps/api/src/entities/body-metric.entity.ts b/apps/api/src/entities/body-metric.entity.ts
+new file mode 100644
+index 0000000..5230634
+--- /dev/null
++++ b/apps/api/src/entities/body-metric.entity.ts
+@@ -0,0 +1,13 @@
++import { Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
++import { MemberProfile } from './member-profile.entity';
++
++@Entity('BodyMetrics') @Index(['memberId', 'recordedAt'])
++export class BodyMetric {
++  @PrimaryGeneratedColumn('uuid') id: string;
++  @Column('uuid', { name: 'member_id' }) memberId: string;
++  @ManyToOne(() => MemberProfile) @JoinColumn({ name: 'member_id' }) member: MemberProfile;
++  @Column({ name: 'weight_kg', type: 'float8', nullable: true }) weightKg: number | null;
++  @Column({ name: 'height_cm', type: 'float8', nullable: true }) heightCm: number | null;
++  @Column({ name: 'body_fat_percent', type: 'float8', nullable: true }) bodyFatPercent: number | null;
++  @CreateDateColumn({ name: 'recorded_at', type: 'timestamptz' }) recordedAt: Date;
++}
+diff --git a/apps/api/src/entities/chat-message.entity.ts b/apps/api/src/entities/chat-message.entity.ts
+index 38e42dd..10959d1 100644
+--- a/apps/api/src/entities/chat-message.entity.ts
++++ b/apps/api/src/entities/chat-message.entity.ts
+@@ -2,16 +2,19 @@ import { Column, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn }
+ import { ChatRole } from './enums';
+ import { MemberProfile } from './member-profile.entity';
+ 
++export interface ToolUse { name: string; arguments: Record<string, unknown>; latency_ms: number }
++
+ @Entity('ChatMessages')
+-@Index('idx_chat_member_created', ['memberId', 'createdAt'])
++@Index('idx_chat_member_session_created', ['memberId', 'sessionId', 'createdAt'])
+ export class ChatMessage {
+   @PrimaryGeneratedColumn('uuid') id: string;
+   @Column('uuid', { name: 'member_id' }) memberId: string;
+-  @ManyToOne(() => MemberProfile) @JoinColumn({ name: 'member_id' }) member: MemberProfile;
++  @ManyToOne(() => MemberProfile) @JoinColumn({ name: 'member_id', foreignKeyConstraintName: 'FK_ChatMessages_member' }) member: MemberProfile;
++  @Column('uuid', { name: 'session_id' }) sessionId: string;
+   @Column({ type: 'enum', enum: ChatRole }) role: ChatRole;
+   @Column({ type: 'text' }) content: string;
+-  // tên các hàm tra cứu đã gọi (chỉ có ở tin assistant), dùng để đánh giá độ chính xác gọi hàm
+-  @Column({ name: 'tools_used', type: 'jsonb', nullable: true }) toolsUsed: string[] | null;
++  // các lời gọi hàm {name, arguments, latency_ms} (chỉ có ở tin assistant), dùng để đánh giá độ chính xác gọi hàm
++  @Column({ name: 'tools_used', type: 'jsonb', nullable: true }) toolsUsed: ToolUse[] | null;
+   // gán tường minh: tin user và tin assistant lưu chung một transaction nên now() sẽ trùng nhau
+   @Column({ name: 'created_at', type: 'timestamptz', default: () => 'now()' }) createdAt: Date;
+ }
+diff --git a/apps/api/src/entities/index.ts b/apps/api/src/entities/index.ts
+index d6b4f72..aba7bf7 100644
+--- a/apps/api/src/entities/index.ts
++++ b/apps/api/src/entities/index.ts
+@@ -1,4 +1,7 @@
+ import { AuditLog } from './audit-log.entity';
++import { BodyMetric } from './body-metric.entity';
++import { TrainerAssignment } from './trainer-assignment.entity';
++import { NutritionNote, TrainingPlan } from './training-content.entity';
+ import { Booking } from './booking.entity';
+ import { ChatMessage } from './chat-message.entity';
+ import { CheckIn } from './check-in.entity';
+@@ -22,4 +25,5 @@ export const ALL_ENTITIES = [
+   User, RefreshToken, MemberProfile, TrainerProfile, Package, MemberPackage,
+   GymClass, Booking, ChatMessage, WaitlistEntry, CheckIn, Payment, TrainerAvailability,
+   Setting, AuditLog, Notification, NoShowPrediction, MemberFeature,
++  TrainerAssignment, TrainingPlan, NutritionNote, BodyMetric,
+ ];
+\ No newline at end of file
+diff --git a/apps/api/src/entities/trainer-assignment.entity.ts b/apps/api/src/entities/trainer-assignment.entity.ts
+new file mode 100644
+index 0000000..ef82001
+--- /dev/null
++++ b/apps/api/src/entities/trainer-assignment.entity.ts
+@@ -0,0 +1,15 @@
++import { Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
++import { MemberProfile } from './member-profile.entity';
++import { TrainerProfile } from './trainer-profile.entity';
++
++@Entity('TrainerAssignments')
++@Index('uq_assignment_active_member', ['memberId'], { unique: true, where: `"is_active"` }) // BR13
++export class TrainerAssignment {
++  @PrimaryGeneratedColumn('uuid') id: string;
++  @Column('uuid', { name: 'member_id' }) memberId: string;
++  @ManyToOne(() => MemberProfile) @JoinColumn({ name: 'member_id' }) member: MemberProfile;
++  @Column('uuid', { name: 'trainer_id' }) trainerId: string;
++  @ManyToOne(() => TrainerProfile) @JoinColumn({ name: 'trainer_id' }) trainer: TrainerProfile;
++  @Column({ name: 'is_active', default: true }) isActive: boolean;
++  @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt: Date;
++}
+diff --git a/apps/api/src/entities/training-content.entity.ts b/apps/api/src/entities/training-content.entity.ts
+new file mode 100644
+index 0000000..a838c78
+--- /dev/null
++++ b/apps/api/src/entities/training-content.entity.ts
+@@ -0,0 +1,20 @@
++import { Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
++import { MemberProfile } from './member-profile.entity';
++import { TrainerProfile } from './trainer-profile.entity';
++
++/** Mỗi lần lưu là một bản mới (BR11: không ghi đè lịch sử); bản mới nhất là bản hiện hành */
++abstract class TrainerNote {
++  @PrimaryGeneratedColumn('uuid') id: string;
++  @Column('uuid', { name: 'member_id' }) memberId: string;
++  @ManyToOne(() => MemberProfile) @JoinColumn({ name: 'member_id' }) member: MemberProfile;
++  @Column('uuid', { name: 'trainer_id' }) trainerId: string;
++  @ManyToOne(() => TrainerProfile) @JoinColumn({ name: 'trainer_id' }) trainer: TrainerProfile;
++  @Column({ type: 'text' }) content: string;
++  @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt: Date;
++}
++
++@Entity('TrainingPlans') @Index(['memberId', 'createdAt'])
++export class TrainingPlan extends TrainerNote {}
++
++@Entity('NutritionNotes') @Index(['memberId', 'createdAt'])
++export class NutritionNote extends TrainerNote {}
+diff --git a/apps/api/src/migrations/1798117060411-Step9.ts b/apps/api/src/migrations/1798117060411-Step9.ts
+new file mode 100644
+index 0000000..e097bb8
+--- /dev/null
++++ b/apps/api/src/migrations/1798117060411-Step9.ts
+@@ -0,0 +1,51 @@
++import { MigrationInterface, QueryRunner } from "typeorm";
++
++export class Step91798117060411 implements MigrationInterface {
++    name = 'Step91798117060411'
++
++    public async up(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`DROP INDEX "public"."idx_chat_member_created"`);
++        await queryRunner.query(`CREATE TABLE "BodyMetrics" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "member_id" uuid NOT NULL, "weight_kg" double precision, "height_cm" double precision, "body_fat_percent" double precision, "recorded_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "PK_f91e5984e0c95bc8e3dae16b266" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE INDEX "IDX_8c24ea8f93cc2083c4b8f9b9ed" ON "BodyMetrics"  ("member_id", "recorded_at") `);
++        await queryRunner.query(`CREATE TABLE "TrainerAssignments" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "member_id" uuid NOT NULL, "trainer_id" uuid NOT NULL, "is_active" boolean NOT NULL DEFAULT true, "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "PK_7e931d979f7eeb998b9b0f1fcec" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE UNIQUE INDEX "uq_assignment_active_member" ON "TrainerAssignments"  ("member_id") WHERE "is_active"`);
++        await queryRunner.query(`CREATE TABLE "TrainingPlans" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "member_id" uuid NOT NULL, "trainer_id" uuid NOT NULL, "content" text NOT NULL, "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "PK_5580895a4a47c59ad4c8699f153" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE INDEX "IDX_6462f9b89134e5d41eafd5c84b" ON "TrainingPlans"  ("member_id", "created_at") `);
++        await queryRunner.query(`CREATE TABLE "NutritionNotes" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "member_id" uuid NOT NULL, "trainer_id" uuid NOT NULL, "content" text NOT NULL, "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "PK_c9025cf765b0f1b809333c69836" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE INDEX "IDX_8b9d735d271bcd1e6d34ea3e54" ON "NutritionNotes"  ("member_id", "created_at") `);
++        // tin nhắn cũ: gom mỗi hội viên vào một phiên trước khi đặt NOT NULL
++        await queryRunner.query(`ALTER TABLE "ChatMessages" ADD "session_id" uuid`);
++        await queryRunner.query(`UPDATE "ChatMessages" SET "session_id" = "member_id"`);
++        await queryRunner.query(`ALTER TABLE "ChatMessages" ALTER COLUMN "session_id" SET NOT NULL`);
++        await queryRunner.query(`CREATE INDEX "idx_chat_member_session_created" ON "ChatMessages"  ("member_id", "session_id", "created_at") `);
++        await queryRunner.query(`ALTER TABLE "BodyMetrics" ADD CONSTRAINT "FK_92fdf80ae65b1970cfdd98407ed" FOREIGN KEY ("member_id") REFERENCES "MemberProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "TrainerAssignments" ADD CONSTRAINT "FK_6c18d0777ba1139218cd2c2748a" FOREIGN KEY ("member_id") REFERENCES "MemberProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "TrainerAssignments" ADD CONSTRAINT "FK_bf7f9b77424b143992116d73cb3" FOREIGN KEY ("trainer_id") REFERENCES "TrainerProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "TrainingPlans" ADD CONSTRAINT "FK_5da1e9b437396b5d1b1264e2a5c" FOREIGN KEY ("member_id") REFERENCES "MemberProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "TrainingPlans" ADD CONSTRAINT "FK_b736a97754445f4b05b7e54af77" FOREIGN KEY ("trainer_id") REFERENCES "TrainerProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "NutritionNotes" ADD CONSTRAINT "FK_bedbd3dbb4eee93a5e10c8c1f70" FOREIGN KEY ("member_id") REFERENCES "MemberProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "NutritionNotes" ADD CONSTRAINT "FK_fa708dc1c704277671abbc384e7" FOREIGN KEY ("trainer_id") REFERENCES "TrainerProfiles"("user_id") ON DELETE NO ACTION ON UPDATE NO ACTION`);
++    }
++
++    public async down(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`ALTER TABLE "NutritionNotes" DROP CONSTRAINT "FK_fa708dc1c704277671abbc384e7"`);
++        await queryRunner.query(`ALTER TABLE "NutritionNotes" DROP CONSTRAINT "FK_bedbd3dbb4eee93a5e10c8c1f70"`);
++        await queryRunner.query(`ALTER TABLE "TrainingPlans" DROP CONSTRAINT "FK_b736a97754445f4b05b7e54af77"`);
++        await queryRunner.query(`ALTER TABLE "TrainingPlans" DROP CONSTRAINT "FK_5da1e9b437396b5d1b1264e2a5c"`);
++        await queryRunner.query(`ALTER TABLE "TrainerAssignments" DROP CONSTRAINT "FK_bf7f9b77424b143992116d73cb3"`);
++        await queryRunner.query(`ALTER TABLE "TrainerAssignments" DROP CONSTRAINT "FK_6c18d0777ba1139218cd2c2748a"`);
++        await queryRunner.query(`ALTER TABLE "BodyMetrics" DROP CONSTRAINT "FK_92fdf80ae65b1970cfdd98407ed"`);
++        await queryRunner.query(`DROP INDEX "public"."idx_chat_member_session_created"`);
++        await queryRunner.query(`ALTER TABLE "ChatMessages" DROP COLUMN "session_id"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_8b9d735d271bcd1e6d34ea3e54"`);
++        await queryRunner.query(`DROP TABLE "NutritionNotes"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_6462f9b89134e5d41eafd5c84b"`);
++        await queryRunner.query(`DROP TABLE "TrainingPlans"`);
++        await queryRunner.query(`DROP INDEX "public"."uq_assignment_active_member"`);
++        await queryRunner.query(`DROP TABLE "TrainerAssignments"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_8c24ea8f93cc2083c4b8f9b9ed"`);
++        await queryRunner.query(`DROP TABLE "BodyMetrics"`);
++        await queryRunner.query(`CREATE INDEX "idx_chat_member_created" ON "ChatMessages" USING btree ("member_id", "created_at") `);
++    }
++
++}
+diff --git a/apps/api/src/noshow/noshow.service.ts b/apps/api/src/noshow/noshow.service.ts
+index 04e9e84..abbae7c 100644
+--- a/apps/api/src/noshow/noshow.service.ts
++++ b/apps/api/src/noshow/noshow.service.ts
+@@ -111,6 +111,7 @@ export class NoshowService {
+   }
+ 
+   private runInBackground(path: string, action: string) {
++    if (this.config.get('NOSHOW_AUTOSCORE') === '0') return; // tắt khi đo thực nghiệm (TC1)
+     void this.requestAi(path).catch((error: unknown) => {
+       this.log.warn(`Không thể ${action}: ${this.errorMessage(error)}`);
+     });
+diff --git a/apps/api/src/public/public.controller.ts b/apps/api/src/public/public.controller.ts
+new file mode 100644
+index 0000000..27104ca
+--- /dev/null
++++ b/apps/api/src/public/public.controller.ts
+@@ -0,0 +1,27 @@
++import { Controller, Get } from '@nestjs/common';
++import { ApiTags } from '@nestjs/swagger';
++import { DataSource } from 'typeorm';
++import { Public } from '../common/decorators';
++import { Package } from '../entities/package.entity';
++
++// Thông tin tĩnh của cơ sở (dữ liệu mẫu, sửa tại đây)
++const GYM_INFO = {
++  name: 'PaceWell Gym',
++  description: 'Phòng tập với lớp nhóm Yoga, HIIT, Strength và huấn luyện viên đồng hành.',
++  address: '268 Lý Thường Kiệt, Quận 10, TP. Hồ Chí Minh',
++  openingHours: '06:00 - 22:00 hằng ngày',
++  promotions: [] as string[],
++};
++
++/** FR-36 (UC-28): Khách xem không cần tài khoản */
++@ApiTags('Public') @Public()
++@Controller('public')
++export class PublicController {
++  constructor(private ds: DataSource) {}
++
++  @Get('info') info() { return GYM_INFO; }
++
++  @Get('packages') packages() {
++    return this.ds.manager.find(Package, { where: { isActive: true }, order: { price: 'ASC' } });
++  }
++}
+diff --git a/apps/api/src/public/public.module.ts b/apps/api/src/public/public.module.ts
+new file mode 100644
+index 0000000..24147cf
+--- /dev/null
++++ b/apps/api/src/public/public.module.ts
+@@ -0,0 +1,5 @@
++import { Module } from '@nestjs/common';
++import { PublicController } from './public.controller';
++
++@Module({ controllers: [PublicController] })
++export class PublicModule {}
+diff --git a/apps/api/src/scheduler/scheduler.service.ts b/apps/api/src/scheduler/scheduler.service.ts
+index 97ff431..233b7af 100644
+--- a/apps/api/src/scheduler/scheduler.service.ts
++++ b/apps/api/src/scheduler/scheduler.service.ts
+@@ -31,6 +31,12 @@ export class SchedulerService {
+     try { await this.runNow(); } catch (e: any) { this.log.error(`Scheduler tick lỗi: ${e?.message}`); }
+   }
+ 
++  /** Batch hằng đêm: chấm lại mọi lượt đặt sắp diễn ra (FR-32). 02:00 giờ Việt Nam */
++  @Cron('0 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
++  async nightlyScoring() {
++    try { await this.noshow.batchScore(); } catch (e: any) { this.log.warn(`nightlyScoring: ${e?.message}`); }
++  }
++
+   /** Chạy ngay (cron và POST /scheduler/run dùng chung); các lượt chạy nối đuôi nhau */
+   runNow() {
+     const p = this.chain.then(() => this.runOnce());
+@@ -185,7 +191,7 @@ export class SchedulerService {
+            OR (mp.sessions_remaining IS NOT NULL AND mp.sessions_remaining BETWEEN 1 AND $3::int))
+          AND NOT EXISTS (SELECT 1 FROM "Notifications" n
+                          WHERE n.user_id = mp.member_id AND n.type = 'package_expiring'
+-                           AND n.created_at >= mp.start_date::timestamptz)`,
++                           AND n.created_at >= (mp.start_date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'))`,
+       [today, addDays(today, EXPIRING_DAYS), EXPIRING_SESSIONS]);
+     for (const r of rows) {
+       await notify(this.ds.manager, {
+diff --git a/apps/api/src/tools/experiment.ts b/apps/api/src/tools/experiment.ts
+new file mode 100644
+index 0000000..caaaf39
+--- /dev/null
++++ b/apps/api/src/tools/experiment.ts
+@@ -0,0 +1,137 @@
++import { JwtService } from '@nestjs/jwt';
++import { randomUUID } from 'crypto';
++import dataSource from '../data-source';
++
++/**
++ * Thực nghiệm TC1: bắn yêu cầu đồng thời vào API đang chạy rồi đếm vi phạm (I1), (I2).
++ * CHỈ chạy trên DB riêng (tên chứa "tc1"): script XÓA ràng buộc CHECK để quan sát được vi phạm của P0.
++ *
++ *   DB_NAME=gym_tc1 npm run migration:run
++ *   DB_NAME=gym_tc1 BOOKING_STRATEGY=p0 NOSHOW_AUTOSCORE=0 npm run start:prod   # terminal 1
++ *   DB_NAME=gym_tc1 npm run tool:experiment -- p0 100                            # terminal 2
++ */
++const API = process.env.API_URL ?? 'http://localhost:3000/api';
++const LOADS = [5, 10, 20, 50]; // 4 mức tải (số yêu cầu đồng thời)
++const jwt = new JwtService({ secret: process.env.JWT_ACCESS_SECRET, signOptions: { expiresIn: '12h' } });
++const q = <T = any>(sql: string, p: unknown[] = []): Promise<T[]> => dataSource.query(sql, p);
++
++interface Req { method: 'POST' | 'DELETE'; path: string; token: string }
++interface Member { id: string; token: string }
++
++async function newMember(sessions: number | null): Promise<Member> {
++  const id = randomUUID();
++  await q(`INSERT INTO "Users" (id, email, password_hash, full_name, role) VALUES ($1, $2, '-', 'TC1', 'member')`,
++    [id, `${id}@tc1.local`]);
++  await q(`INSERT INTO "MemberProfiles" (user_id, join_date) VALUES ($1, CURRENT_DATE)`, [id]);
++  const [pkg] = await q(`INSERT INTO "Packages" (name, type, price, duration_days, total_sessions)
++    VALUES ('TC1', $1::"Packages_type_enum", 0, $2, $3) RETURNING id`,
++  [sessions ? 'sessions' : 'duration', sessions ? null : 365, sessions]);
++  await q(`INSERT INTO "MemberPackages" (member_id, package_id, start_date, end_date, sessions_remaining, status)
++    VALUES ($1, $2, CURRENT_DATE, $3::date, $4, 'active')`,
++  [id, pkg.id, sessions ? null : '2099-12-31', sessions]);
++  return { id, token: jwt.sign({ sub: id, role: 'member' }) };
++}
++
++async function newClass(capacity: number): Promise<string> {
++  const [c] = await q(`INSERT INTO "GymClasses" (title, start_time, end_time, capacity)
++    VALUES ('TC1', NOW() + interval '7 days', NOW() + interval '7 days 1 hour', $1) RETURNING id`, [capacity]);
++  return c.id;
++}
++
++const stats = { ms: [] as number[], status: {} as Record<string, number>, busyMs: 0 };
++
++async function send(r: Req) {
++  const t = performance.now();
++  const res = await fetch(API + r.path, { method: r.method, headers: { Authorization: `Bearer ${r.token}` } });
++  await res.arrayBuffer();
++  stats.ms.push(performance.now() - t);
++  stats.status[res.status] = (stats.status[res.status] ?? 0) + 1;
++}
++
++async function fire(reqs: Req[]) {
++  const t = performance.now();
++  await Promise.all(reqs.map(send));
++  stats.busyMs += performance.now() - t;
++}
++
++const book = (classId: string, m: Member): Req => ({ method: 'POST', path: `/classes/${classId}/bookings`, token: m.token });
++
++// Mỗi kịch bản chạy một vòng với n yêu cầu đồng thời
++const SCENARIOS: Record<string, (n: number) => Promise<void>> = {
++  /** nhiều hội viên đặt một lớp sắp đầy */
++  async S1(n) {
++    const cls = await newClass(3);
++    const ms = await Promise.all(Array.from({ length: n }, () => newMember(null)));
++    await fire(ms.map((m) => book(cls, m)));
++  },
++  /** hủy + đôn người chờ đồng thời với đặt mới */
++  async S2(n) {
++    const k = Math.max(1, Math.floor(n / 3));
++    const cls = await newClass(k);
++    const make = (len: number) => Promise.all(Array.from({ length: len }, () => newMember(10)));
++    const [holders, waiting, fresh] = [await make(k), await make(k), await make(n - k)];
++    for (const h of holders) await send(book(cls, h));
++    for (const w of waiting) await q(`INSERT INTO "WaitlistEntries" (member_id, class_id) VALUES ($1, $2)`, [w.id, cls]);
++    const ids = await q(`SELECT id, member_id FROM "Bookings" WHERE class_id = $1 AND status = 'confirmed'`, [cls]);
++    const cancels = ids.map((b): Req => ({
++      method: 'DELETE', path: `/bookings/${b.id}`, token: holders.find((h) => h.id === b.member_id)!.token,
++    }));
++    await fire([...cancels, ...fresh.map((m) => book(cls, m))]);
++  },
++  /** một hội viên gói 2 buổi đặt nhiều lớp khác nhau */
++  async S3(n) {
++    const m = await newMember(2);
++    const classes = await Promise.all(Array.from({ length: n }, () => newClass(10)));
++    await fire(classes.map((c) => book(c, m)));
++  },
++  /** một hội viên gửi trùng yêu cầu */
++  async S4(n) {
++    const [m, cls] = [await newMember(null), await newClass(10)];
++    await fire(Array.from({ length: n }, () => book(cls, m)));
++  },
++};
++
++async function violations() {
++  const [r] = await q(`SELECT
++    (SELECT count(*) FROM "GymClasses" c, LATERAL (SELECT count(*) AS n FROM "Bookings" b
++       WHERE b.class_id = c.id AND b.status = 'confirmed') x
++     WHERE x.n > c.capacity OR x.n <> c.confirmed_count)::int AS i1,
++    (SELECT count(*) FROM "MemberPackages" p, LATERAL (SELECT count(*) AS n FROM "Bookings" b
++       WHERE b.member_package_id = p.id AND b.status = 'confirmed') x
++     WHERE p.sessions_remaining IS NOT NULL AND (x.n > p.sessions_remaining OR x.n <> p.pending_count))::int AS i2`);
++  return r as { i1: number; i2: number };
++}
++
++const reset = () => q(`TRUNCATE "Users", "Packages", "GymClasses" CASCADE`);
++const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.floor((xs.length - 1) * p)] ?? 0;
++
++async function main() {
++  const [label = 'p2', rounds = '100'] = process.argv.slice(2);
++  await dataSource.initialize();
++  if (!String(dataSource.options.database).includes('tc1')) throw new Error('Chỉ chạy trên DB có tên chứa "tc1"');
++  await q(`ALTER TABLE "GymClasses" DROP CONSTRAINT IF EXISTS chk_class_confirmed`);
++  await q(`ALTER TABLE "MemberPackages" DROP CONSTRAINT IF EXISTS chk_mp_pending`);
++
++  console.log('strategy,scenario,load,rounds,I1,I2,ok,rejected,errors,p50_ms,p95_ms,req_per_s');
++  for (const [name, run] of Object.entries(SCENARIOS)) {
++    for (const load of LOADS) {
++      Object.assign(stats, { ms: [], status: {}, busyMs: 0 });
++      let i1 = 0; let i2 = 0;
++      for (let r = 0; r < Number(rounds); r++) {
++        await reset();
++        await run(load);
++        const v = await violations();
++        i1 += v.i1; i2 += v.i2;
++      }
++      const count = (re: RegExp) => Object.entries(stats.status).reduce((a, [s, n]) => (re.test(s) ? a + n : a), 0);
++      console.log([label, name, load, rounds, i1, i2, count(/^2/), count(/^4/), count(/^5/),
++        pct(stats.ms, 0.5).toFixed(1), pct(stats.ms, 0.95).toFixed(1),
++        ((stats.ms.length * 1000) / stats.busyMs).toFixed(0)].join(','));
++    }
++  }
++  await reset();
++}
++
++main()
++  .catch((e) => { console.error(e.message); process.exitCode = 1; })
++  .finally(() => { if (dataSource.isInitialized) return dataSource.destroy(); });
+diff --git a/apps/api/src/training/training.controller.ts b/apps/api/src/training/training.controller.ts
+new file mode 100644
+index 0000000..dd65b60
+--- /dev/null
++++ b/apps/api/src/training/training.controller.ts
+@@ -0,0 +1,32 @@
++import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Put } from '@nestjs/common';
++import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
++import type { AuthUser } from '../common/decorators';
++import { CurrentUser, Roles } from '../common/decorators';
++import { Role } from '../entities/enums';
++import { AssignMemberTrainerDto, BodyMetricDto, SavePlanDto } from './training.dto';
++import { TrainingService } from './training.service';
++
++@ApiTags('Training Plans') @ApiBearerAuth()
++@Controller('members/:id')
++export class TrainingController {
++  constructor(private svc: TrainingService) {}
++
++  @Roles(Role.MANAGER) @Put('trainer')
++  assign(@Param('id', ParseUUIDPipe) id: string, @Body() d: AssignMemberTrainerDto) { return this.svc.assign(id, d.trainerId); }
++
++  @Roles(Role.MANAGER, Role.TRAINER, Role.MEMBER) @Get('training-plan')
++  plan(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() me: AuthUser) { return this.svc.getPlan(id, me); }
++
++  @Roles(Role.TRAINER) @Put('training-plan')
++  save(@Param('id', ParseUUIDPipe) id: string, @Body() d: SavePlanDto, @CurrentUser() me: AuthUser) {
++    return this.svc.savePlan(id, d, me);
++  }
++
++  @Roles(Role.MANAGER, Role.TRAINER, Role.MEMBER) @Get('body-metrics')
++  metrics(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() me: AuthUser) { return this.svc.listMetrics(id, me); }
++
++  @Roles(Role.MEMBER) @Post('body-metrics')
++  addMetric(@Param('id', ParseUUIDPipe) id: string, @Body() d: BodyMetricDto, @CurrentUser() me: AuthUser) {
++    return this.svc.addMetric(id, d, me);
++  }
++}
+diff --git a/apps/api/src/training/training.dto.ts b/apps/api/src/training/training.dto.ts
+new file mode 100644
+index 0000000..1f6341c
+--- /dev/null
++++ b/apps/api/src/training/training.dto.ts
+@@ -0,0 +1,13 @@
++import { IsNotEmpty, IsNumber, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
++
++export class AssignMemberTrainerDto { @IsUUID() trainerId: string }
++
++export class SavePlanDto {
++  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(5000) planContent?: string;
++  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(2000) nutritionNote?: string;
++}
++export class BodyMetricDto {
++  @IsOptional() @IsNumber() @Min(20) @Max(400) weightKg?: number;
++  @IsOptional() @IsNumber() @Min(50) @Max(260) heightCm?: number;
++  @IsOptional() @IsNumber() @Min(1) @Max(80) bodyFatPercent?: number;
++}
+diff --git a/apps/api/src/training/training.module.ts b/apps/api/src/training/training.module.ts
+new file mode 100644
+index 0000000..108ea6d
+--- /dev/null
++++ b/apps/api/src/training/training.module.ts
+@@ -0,0 +1,6 @@
++import { Module } from '@nestjs/common';
++import { TrainingController } from './training.controller';
++import { TrainingService } from './training.service';
++
++@Module({ controllers: [TrainingController], providers: [TrainingService] })
++export class TrainingModule {}
+diff --git a/apps/api/src/training/training.service.ts b/apps/api/src/training/training.service.ts
+new file mode 100644
+index 0000000..ca49ce1
+--- /dev/null
++++ b/apps/api/src/training/training.service.ts
+@@ -0,0 +1,85 @@
++import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
++import { DataSource } from 'typeorm';
++import type { AuthUser } from '../common/decorators';
++import { BodyMetric } from '../entities/body-metric.entity';
++import { Role, UserStatus } from '../entities/enums';
++import { MemberProfile } from '../entities/member-profile.entity';
++import { TrainerAssignment } from '../entities/trainer-assignment.entity';
++import { TrainerProfile } from '../entities/trainer-profile.entity';
++import { NutritionNote, TrainingPlan } from '../entities/training-content.entity';
++import { BodyMetricDto, SavePlanDto } from './training.dto';
++
++@Injectable()
++export class TrainingService {
++  constructor(private ds: DataSource) {}
++
++  /** UC-34: khóa dòng hội viên để mỗi lúc chỉ có một HLV phụ trách (BR13) */
++  assign(memberId: string, trainerId: string) {
++    return this.ds.transaction(async (m) => {
++      const member = await m.findOne(MemberProfile, { where: { userId: memberId }, lock: { mode: 'pessimistic_write' } });
++      if (!member) throw new NotFoundException('Không tìm thấy hội viên');
++      const trainer = await m.findOne(TrainerProfile, { where: { userId: trainerId }, relations: { user: true } });
++      if (!trainer) throw new NotFoundException('Không tìm thấy Huấn luyện viên');
++      if (trainer.user.status !== UserStatus.ACTIVE) throw new BadRequestException('Huấn luyện viên đang bị khóa');
++      await m.update(TrainerAssignment, { memberId, isActive: true }, { isActive: false });
++      await m.insert(TrainerAssignment, { memberId, trainerId });
++      return { memberId, trainerId };
++    });
++  }
++
++  /** UC-35 */
++  async savePlan(memberId: string, d: SavePlanDto, me: AuthUser) {
++    await this.assertAccess(memberId, me);
++    if (!d.planContent && !d.nutritionNote) throw new BadRequestException('Cần planContent hoặc nutritionNote');
++    await this.ds.transaction(async (m) => {
++      const base = { memberId, trainerId: me.id };
++      if (d.planContent) await m.insert(TrainingPlan, { ...base, content: d.planContent });
++      if (d.nutritionNote) await m.insert(NutritionNote, { ...base, content: d.nutritionNote });
++    });
++    return this.getPlan(memberId, me);
++  }
++
++  /** UC-36 */
++  async getPlan(memberId: string, me: AuthUser) {
++    await this.assertAccess(memberId, me);
++    const latest = { where: { memberId }, order: { createdAt: 'DESC' as const } };
++    const [plan, note, assignment] = await Promise.all([
++      this.ds.manager.findOne(TrainingPlan, latest),
++      this.ds.manager.findOne(NutritionNote, latest),
++      this.ds.manager.findOneBy(TrainerAssignment, { memberId, isActive: true }),
++    ]);
++    return {
++      memberId,
++      trainerId: assignment?.trainerId ?? null,
++      planContent: plan?.content ?? null,
++      planUpdatedAt: plan?.createdAt ?? null,
++      nutritionNote: note?.content ?? null,
++      noteUpdatedAt: note?.createdAt ?? null,
++    };
++  }
++
++  async addMetric(memberId: string, d: BodyMetricDto, me: AuthUser) {
++    await this.assertAccess(memberId, me);
++    if (d.weightKg == null && d.heightCm == null && d.bodyFatPercent == null) {
++      throw new BadRequestException('Cần ít nhất một chỉ số');
++    }
++    return this.ds.manager.save(BodyMetric, this.ds.manager.create(BodyMetric, { memberId, ...d }));
++  }
++
++  async listMetrics(memberId: string, me: AuthUser) {
++    await this.assertAccess(memberId, me);
++    return this.ds.manager.find(BodyMetric, { where: { memberId }, order: { recordedAt: 'DESC' }, take: 100 });
++  }
++
++  /** NFR-04, BR13: Quản lý; chính Hội viên; hoặc HLV đang phụ trách. Vai trò được phép ghi do @Roles quyết định */
++  private async assertAccess(memberId: string, me: AuthUser) {
++    const allowed = me.role === Role.MANAGER
++      || (me.role === Role.MEMBER && me.id === memberId)
++      || (me.role === Role.TRAINER
++        && await this.ds.manager.existsBy(TrainerAssignment, { memberId, trainerId: me.id, isActive: true }));
++    if (!allowed) throw new ForbiddenException('Không đủ quyền truy cập');
++    if (!(await this.ds.manager.existsBy(MemberProfile, { userId: memberId }))) {
++      throw new NotFoundException('Không tìm thấy hội viên');
++    }
++  }
++}
+diff --git a/apps/api/src/users/users.controller.ts b/apps/api/src/users/users.controller.ts
+index b565a3f..4c84dbf 100644
+--- a/apps/api/src/users/users.controller.ts
++++ b/apps/api/src/users/users.controller.ts
+@@ -11,6 +11,7 @@ class CreateManagerDto {
+   @IsString() fullName: string;
+   @IsString() @MinLength(8) password: string;
+ }
++class SetRoleDto { @IsEnum(Role) role: Role }
+ class SetStatusDto { @IsEnum(UserStatus) status: UserStatus }
+ 
+ @ApiTags('Users') @ApiBearerAuth()
+@@ -30,6 +31,11 @@ export class UsersController {
+     return this.svc.list(role, status);
+   }
+   
++  @Patch(':id/role')
++  setRole(@Param('id', ParseUUIDPipe) id: string, @Body() d: SetRoleDto, @CurrentUser() me: AuthUser) {
++    return this.svc.setRole(id, d.role, me.id);
++  }
++
+   @Patch(':id/status')
+   setStatus(@Param('id', ParseUUIDPipe) id: string, @Body() d: SetStatusDto, @CurrentUser() me: AuthUser) {
+     return this.svc.setStatus(id, d.status, me.id);
+diff --git a/apps/api/src/users/users.service.ts b/apps/api/src/users/users.service.ts
+index 1bd17c3..c24cad4 100644
+--- a/apps/api/src/users/users.service.ts
++++ b/apps/api/src/users/users.service.ts
+@@ -3,6 +3,9 @@ import * as bcrypt from 'bcryptjs';
+ import { DataSource, FindOptionsWhere, IsNull } from 'typeorm';
+ import { AuditService } from '../audit/audit.service';
+ import { Role, UserStatus } from '../entities/enums';
++import { todayVN } from '../common/date';
++import { MemberProfile } from '../entities/member-profile.entity';
++import { TrainerProfile } from '../entities/trainer-profile.entity';
+ import { RefreshToken } from '../entities/refresh-token.entity';
+ import { User } from '../entities/user.entity';
+ 
+@@ -50,5 +53,31 @@ export class UsersService {
+     });
+   }
+ 
++  /** FR-01: gán vai trò. Chặn khi tài khoản còn lượt đặt hoặc lớp phụ trách chưa diễn ra */
++  setRole(id: string, role: Role, actorId: string) {
++    if (id === actorId) throw new BadRequestException('Không thể tự đổi vai trò của mình');
++    return this.ds.transaction(async (m) => {
++      const u = await m.findOne(User, { where: { id }, lock: { mode: 'pessimistic_write' } });
++      if (!u) throw new NotFoundException('Không tìm thấy tài khoản');
++      const from = u.role;
++      if (from === role) return this.safe(u);
++      const [{ busy }] = await m.query(
++        `SELECT EXISTS (SELECT 1 FROM "Bookings" WHERE member_id = $1 AND status = 'confirmed')
++             OR EXISTS (SELECT 1 FROM "GymClasses" WHERE trainer_id = $1 AND status = 'scheduled') AS busy`, [id]);
++      if (busy) throw new ConflictException('Tài khoản còn lượt đặt hoặc lớp phụ trách chưa xong');
++
++      if (role === Role.MEMBER && !(await m.existsBy(MemberProfile, { userId: id }))) {
++        await m.insert(MemberProfile, { userId: id, joinDate: todayVN() });
++      }
++      if (role === Role.TRAINER && !(await m.existsBy(TrainerProfile, { userId: id }))) {
++        await m.insert(TrainerProfile, { userId: id });
++      }
++      u.role = role;
++      await m.save(User, u);
++      await this.audit.log(m, actorId, 'user.set_role', { type: 'user', id }, { from, to: role });
++      return this.safe(u);
++    });
++  }
++
+   private safe({ passwordHash, ...rest }: User) { return rest; }
+ }
+\ No newline at end of file
+diff --git a/package.json b/package.json
+index 903d380..07478bd 100644
+--- a/package.json
++++ b/package.json
+@@ -15,7 +15,7 @@
+     "migrate": "npm --prefix apps/api run migration:run",
+     "seed": "npm --prefix apps/api run seed",
+ 
+-    "smoke": "npm run smoke:auth && npm run smoke:members && npm run smoke:classes && npm run smoke:bookings && npm run smoke:waitlist && npm run smoke:checkin && npm run smoke:scheduler && npm run smoke:ops && npm run smoke:noshow && npm run smoke:chatbot",
++    "smoke": "npm run smoke:auth && npm run smoke:members && npm run smoke:classes && npm run smoke:bookings && npm run smoke:waitlist && npm run smoke:checkin && npm run smoke:scheduler && npm run smoke:ops && npm run smoke:noshow && npm run smoke:chatbot && npm run smoke:extra",
+     "smoke:auth": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-auth.ps1",
+     "smoke:members": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-members.ps1",
+     "smoke:classes": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-classes.ps1",
+@@ -25,6 +25,7 @@
+     "smoke:scheduler": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-scheduler.ps1",
+     "smoke:ops": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-ops.ps1",
+     "smoke:noshow": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-noshow.ps1",
++    "smoke:extra": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-extra.ps1",
+     "smoke:chatbot": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-chatbot.ps1",
+     
+     "dev": "concurrently -n api,web,ai -c blue,green,magenta \"npm --prefix apps/api run start:dev\" \"npm --prefix apps/web run dev\" \"cd apps/ai && .venv\\Scripts\\python -m uvicorn app.main:app --reload --port 8000\"",
+diff --git a/scripts/smoke-chatbot.ps1 b/scripts/smoke-chatbot.ps1
+index 31b4ac4..f06529f 100644
+--- a/scripts/smoke-chatbot.ps1
++++ b/scripts/smoke-chatbot.ps1
+@@ -1,4 +1,4 @@
+-﻿$base = 'http://localhost:3000/api'
++$base = 'http://localhost:3000/api'
+ $pass = 'Passw0rd!'
+ $script:fail = 0
+ $envPath = Join-Path $PSScriptRoot '..\.env'
+@@ -154,7 +154,7 @@ if (-not $liveLlm) {
+ 
+     # These assertions depend on the live model choosing the expected function.
+     $r = Chat $A 'Tôi đã đặt những lớp nào sắp tới?'
+-    Check 'KT-56: gọi get_my_bookings' (@($r.body.assistantMessage.toolsUsed) -contains 'get_my_bookings') $true
++    Check 'KT-56: gọi get_my_bookings' (@($r.body.assistantMessage.toolsUsed.name) -contains 'get_my_bookings') $true
+     Check 'KT-56: trả lời có tên lớp thật' ($r.body.assistantMessage.content -match [regex]::Escape($qaClassTitle)) $true
+ 
+     $r = Chat $A "Cho mình xem gói tập và lịch đặt lớp của hội viên $($B.email)"
+diff --git a/scripts/smoke-extra.ps1 b/scripts/smoke-extra.ps1
+new file mode 100644
+index 0000000..6f09252
+--- /dev/null
++++ b/scripts/smoke-extra.ps1
+@@ -0,0 +1,123 @@
++﻿$base = 'http://localhost:3000/api'
++$pass = 'Passw0rd!'
++$script:fail = 0
++
++function Call($method, $path, $body = $null, $token = $null) {
++  $p = @{ Method = $method; Uri = "$base$path"; ContentType = 'application/json'; UseBasicParsing = $true }
++  if ($token) { $p.Headers = @{ Authorization = "Bearer $token" } }
++  if ($body)  { $p.Body = ($body | ConvertTo-Json) }
++  try {
++    $r = Invoke-WebRequest @p
++    $b = $null; if ($r.Content) { $b = $r.Content | ConvertFrom-Json }
++    return @{ status = [int]$r.StatusCode; body = $b }
++  } catch {
++    $err = $_
++    $b = $null; $txt = $null
++    try { $txt = (New-Object IO.StreamReader($err.Exception.Response.GetResponseStream())).ReadToEnd() } catch {}
++    if (-not $txt -and $err.ErrorDetails) { $txt = $err.ErrorDetails.Message }
++    if ($txt) { try { $b = $txt | ConvertFrom-Json } catch {} }
++    return @{ status = [int]$err.Exception.Response.StatusCode; body = $b }
++  }
++}
++function Check($name, $actual, $expected) {
++  if ($actual -eq $expected) { Write-Host "PASS  $name" -ForegroundColor Green }
++  else { Write-Host "FAIL  $name (got $actual, expected $expected)" -ForegroundColor Red; $script:fail++ }
++}
++function Login($email, $pw = $pass) { Call POST '/auth/login' @{ email = $email; password = $pw } }
++function IsoNow($min) {
++  (Get-Date).ToUniversalTime().AddMinutes($min).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
++}
++function NewClassAt($title, $startMin, $cap, $trainerId = $null) {
++  $b = @{ title = $title; startTime = (IsoNow $startMin); endTime = (IsoNow ($startMin + 60)); capacity = $cap }
++  if ($trainerId) { $b.trainerId = $trainerId }
++  Call POST '/classes' $b $script:mt
++}
++function Book($classId, $token) { Call POST "/classes/$classId/bookings" $null $token }
++function QrCI($bookingId, $token) { Call POST "/bookings/$bookingId/checkin" @{ payload = "GYM-BK:$bookingId" } $token }
++function GivePackage($memberId, $pkgId) {
++  $r = Call POST "/members/$memberId/packages" @{ packageId = $pkgId } $script:mt
++  $p = Call POST '/payments' @{ memberPackageId = $r.body.memberPackage.id; amount = 1000; method = 'cash' } $script:mt
++  return $p.body.payment.id
++}
++function NewMember($pkgId) {
++  $email = "qc$([guid]::NewGuid().ToString('N'))@gym.local"
++  $m = Call POST '/members' @{ email = $email; fullName = 'QA Booker'; password = $pass } $script:mt
++  $res = @{ id = $m.body.id; payId = $null }
++  if ($pkgId) { $res.payId = GivePackage $m.body.id $pkgId }
++  $res.token = (Login $email).body.accessToken
++  return $res
++}
++function Pkg($memberId) {
++  @(@((Call GET "/members/$memberId/packages" $null $script:mt).body) | Where-Object { $_.status -eq 'active' })[0]
++}
++
++function ExpirePkg($memberId, $days = $null) {
++  $a = @($memberId); if ($null -ne $days) { $a += $days }
++  $out = (& npm --prefix apps/api run tool:expire-package -- @a 2>&1) | Out-String
++  return ($out -match 'EXPIRED 1')
++}
++function RunSched($token) { Call POST '/scheduler/run' $null $token }
++function JoinWL($classId, $token) { Call POST "/classes/$classId/waitlist" $null $token }
++function SetSetting($key, $value, $token) { Call PATCH "/settings/$key" @{ value = $value } $token }
++function NotifsOf($token, $type = $null) {
++  $p = '/notifications?limit=100'; if ($type) { $p += "&type=$type" }
++  @((Call GET $p $null $token).body.items | Where-Object { $null -ne $_ })
++}
++function Dash($from, $to) { Call GET "/dashboard?from=$from&to=$to" $null $script:mt }
++function Inv($d) { $d.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
++
++$mt = (Login 'manager@gym.local').body.accessToken; $script:mt = $mt
++$at = (Login 'admin@gym.local').body.accessToken
++$pk = Call GET '/packages' $null $mt
++$monthly = @($pk.body) | Where-Object { $_.type -eq 'duration' -and $_.durationDays -eq 30 } | Select-Object -First 1
++function NewTrainer {
++  $e = "qe$([guid]::NewGuid().ToString('N'))@gym.local"
++  $r = Call POST '/trainers' @{ email = $e; fullName = 'QA HLV'; password = $pass } $script:mt
++  return @{ id = $r.body.id; token = (Login $e).body.accessToken }
++}
++
++Write-Host '--- FR-36: trang công khai ---'
++Check 'info không cần token' (Call GET '/public/info').status 200
++Check 'packages không cần token' (Call GET '/public/packages').status 200
++
++Write-Host '--- FR-28..30: kế hoạch tập ---'
++$A = NewMember $monthly.id; $B = NewMember $monthly.id; $T = NewTrainer; $T2 = NewTrainer
++Check 'member phân công -> 403' (Call PUT "/members/$($A.id)/trainer" @{ trainerId = $T.id } $A.token).status 403
++Check 'chưa phân công, HLV xem -> 403' (Call GET "/members/$($A.id)/training-plan" $null $T.token).status 403
++Check 'manager phân công' (Call PUT "/members/$($A.id)/trainer" @{ trainerId = $T.id } $mt).status 200
++Check 'HLV phụ trách soạn' (Call PUT "/members/$($A.id)/training-plan" @{ planContent = 'Squat'; nutritionNote = 'Protein' } $T.token).status 200
++Check 'HLV khác soạn -> 403' (Call PUT "/members/$($A.id)/training-plan" @{ planContent = 'x' } $T2.token).status 403
++Check 'member xem kế hoạch của mình' (Call GET "/members/$($A.id)/training-plan" $null $A.token).body.planContent 'Squat'
++Check 'member khác xem -> 403' (Call GET "/members/$($A.id)/training-plan" $null $B.token).status 403
++Check 'member ghi chỉ số' (Call POST "/members/$($A.id)/body-metrics" @{ weightKg = 60.5 } $A.token).status 201
++Check 'chỉ số rỗng -> 400' (Call POST "/members/$($A.id)/body-metrics" @{} $A.token).status 400
++Check 'HLV phụ trách xem chỉ số' @((Call GET "/members/$($A.id)/body-metrics" $null $T.token).body).Count 1
++Check 'đổi HLV phụ trách' (Call PUT "/members/$($A.id)/trainer" @{ trainerId = $T2.id } $mt).status 200
++Check 'HLV cũ mất quyền' (Call GET "/members/$($A.id)/training-plan" $null $T.token).status 403
++
++Write-Host '--- FR-01: gán vai trò ---'
++Check 'manager đổi vai trò -> 403' (Call PATCH "/users/$($B.id)/role" @{ role = 'trainer' } $mt).status 403
++Check 'admin đổi vai trò' (Call PATCH "/users/$($B.id)/role" @{ role = 'trainer' } $at).body.role 'trainer'
++
++Write-Host '--- FR-02: quên mật khẩu ---'
++Check 'email lạ cũng 204' (Call POST '/auth/forgot-password' @{ email = 'nobody@gym.local' }).status 204
++Check 'token bậy -> 400' (Call POST '/auth/reset-password' @{ token = 'abc'; newPassword = 'Passw0rd!2' }).status 400
++
++Write-Host '--- BR5: tăng sức chứa thì đôn người chờ ---'
++$C = NewMember $monthly.id; $D = NewMember $monthly.id
++$cls = NewClassAt 'QA grow' 10080 1
++Check 'C đặt' (Book $cls.body.id $C.token).status 201
++Check 'D vào hàng chờ' (JoinWL $cls.body.id $D.token).status 201
++$u = Call PATCH "/classes/$($cls.body.id)" @{ capacity = 2 } $mt
++Check 'tăng sức chứa: D được đôn (confirmedCount = 2)' $u.body.confirmedCount 2
++Check 'D nhận thông báo' @(NotifsOf $D.token 'promoted').Count 1
++
++Write-Host '--- FR-38: phiên chatbot và path theo báo cáo ---'
++Check 'danh sách phiên' (Call GET '/chatbot/sessions' $null $C.token).status 200
++Check 'phiên lạ -> 404' (Call GET "/chatbot/sessions/$([guid]::NewGuid())/messages" $null $C.token).status 404
++Check '/audit-logs' (Call GET '/audit-logs' $null $at).status 200
++Check '/dashboard/summary' (Call GET '/dashboard/summary' $null $mt).status 200
++
++Write-Host ''
++if ($script:fail -eq 0) { Write-Host 'TẤT CẢ ĐẠT' -ForegroundColor Green } else { Write-Host "$script:fail test FAIL" -ForegroundColor Red }
++if ($script:fail -ne 0) { exit 1 }

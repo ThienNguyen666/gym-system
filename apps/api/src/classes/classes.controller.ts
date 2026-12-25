@@ -31,6 +31,9 @@ export class ClassesController {
   @Roles(Role.MANAGER, Role.TRAINER) @Get(':id/roster')
   roster(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() me: AuthUser) { return this.svc.roster(id, me); }
 
+  @Roles(Role.MANAGER) @Patch(':id/cancel')
+  cancelPatch(@Param('id', ParseUUIDPipe) id: string) { return this.svc.cancel(id); }
+
   @Roles(Role.MANAGER) @Post(':id/cancel') @HttpCode(200)
   cancel(@Param('id', ParseUUIDPipe) id: string) { return this.svc.cancel(id); }
 }

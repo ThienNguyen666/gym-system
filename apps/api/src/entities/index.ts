@@ -1,4 +1,7 @@
 import { AuditLog } from './audit-log.entity';
+import { BodyMetric } from './body-metric.entity';
+import { TrainerAssignment } from './trainer-assignment.entity';
+import { NutritionNote, TrainingPlan } from './training-content.entity';
 import { Booking } from './booking.entity';
 import { ChatMessage } from './chat-message.entity';
 import { CheckIn } from './check-in.entity';
@@ -22,4 +25,5 @@ export const ALL_ENTITIES = [
   User, RefreshToken, MemberProfile, TrainerProfile, Package, MemberPackage,
   GymClass, Booking, ChatMessage, WaitlistEntry, CheckIn, Payment, TrainerAvailability,
   Setting, AuditLog, Notification, NoShowPrediction, MemberFeature,
+  TrainerAssignment, TrainingPlan, NutritionNote, BodyMetric,
 ];

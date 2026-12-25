@@ -1,8 +1,10 @@
+import { MailService } from './mail.service';
 import { BadRequestException, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcryptjs';
+import { isUUID } from 'class-validator';
 import { createHash, randomUUID } from 'crypto';
 import { IsNull, Repository } from 'typeorm';
 import { UserStatus } from '../entities/enums';
@@ -18,6 +20,7 @@ export class AuthService {
     @InjectRepository(RefreshToken) private tokens: Repository<RefreshToken>,
     private jwt: JwtService,
     private cfg: ConfigService,
+    private mail: MailService,
   ) {}
 
   async login(email: string, password: string) {
@@ -62,6 +65,30 @@ export class AuthService {
     user.passwordHash = await bcrypt.hash(next, 10);
     await this.users.save(user);
     await this.revokeAll(userId); // đổi mật khẩu thì đăng xuất mọi thiết bị
+  }
+
+  /** Luôn trả 204 để không lộ email nào đã đăng ký */
+  async forgotPassword(email: string) {
+    const user = await this.users.findOneBy({ email: email.toLowerCase() });
+    if (!user || user.status !== UserStatus.ACTIVE) return;
+    const token = await this.jwt.signAsync({ sub: user.id }, { secret: this.resetSecret(user), expiresIn: '15m' });
+    await this.mail.sendPasswordReset(user.email, token);
+  }
+
+  async resetPassword(token: string, newPassword: string) {
+    const invalid = new BadRequestException('Liên kết đặt lại không hợp lệ hoặc đã hết hạn');
+    const sub = (this.jwt.decode(token) as { sub?: string } | null)?.sub;
+    const user = sub && isUUID(sub) ? await this.users.findOneBy({ id: sub }) : null;
+    if (!user || user.status !== UserStatus.ACTIVE) throw invalid;
+    try { await this.jwt.verifyAsync(token, { secret: this.resetSecret(user) }); } catch { throw invalid; }
+    user.passwordHash = await bcrypt.hash(newPassword, 10);
+    await this.users.save(user);
+    await this.revokeAll(user.id);
+  }
+
+  // Khóa ký gồm cả hash mật khẩu hiện tại: đổi mật khẩu xong thì token tự vô hiệu (dùng một lần), khỏi cần bảng mới
+  private resetSecret(user: User) {
+    return `${this.cfg.getOrThrow('JWT_REFRESH_SECRET')}:reset:${user.passwordHash}`;
   }
 
   private revokeAll(userId: string) {

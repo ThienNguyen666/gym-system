@@ -2,16 +2,22 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { DataSource, In } from 'typeorm';
 import { BookingsService } from '../bookings/bookings.service';
 import { ClassesService } from '../classes/classes.service';
-import { addDays, fmtVN } from '../common/date';
+import { addDays, fmtVN, toVN } from '../common/date';
 import { BookingStatus, MemberPackageStatus, PaymentStatus, Role, UserStatus } from '../entities/enums';
 import { CheckIn } from '../entities/check-in.entity';
 import { MemberProfile } from '../entities/member-profile.entity';
 import { Payment } from '../entities/payment.entity';
 import { MembersService } from '../members/members.service';
 import { WaitlistService } from '../waitlist/waitlist.service';
-import { BookingFilter, InternalClassesQuery } from './chatbot.dto';
+import { InternalBookingsQuery, InternalCheckinsQuery, InternalClassesQuery } from './chatbot.dto';
 
 const MAX_RANGE_MS = 31 * 86_400_000;
+
+/** Lọc theo ngày học (giờ Việt Nam), hai đầu đều tính */
+const inRange = (d: Date, q: { dateFrom?: string; dateTo?: string }) => {
+  const day = toVN(d).date;
+  return (!q.dateFrom || day >= q.dateFrom) && (!q.dateTo || day <= q.dateTo);
+};
 
 /**
  * Các truy vấn CHỈ ĐỌC cho chatbot (BR15). Mọi hàm nhận memberId do dịch vụ AI giữ từ request đã xác thực,
@@ -77,12 +83,13 @@ export class ChatbotReadService {
     };
   }
 
-  async bookingsList(memberId: string, status?: BookingFilter) {
+  async bookingsList(memberId: string, q: InternalBookingsQuery) {
+    const { status } = q;
     await this.assertActiveMember(memberId);
     if (status === 'waiting') {
       const rows: any[] = await this.waitlist.listForMember(memberId);
       return {
-        items: rows.map((w) => ({
+        items: rows.filter((w) => inRange(new Date(w.startTime), q)).map((w) => ({
           status: 'waiting', classTitle: w.title, classStart: fmtVN(new Date(w.startTime)), position: w.position,
         })),
       };
@@ -90,11 +97,11 @@ export class ChatbotReadService {
     const r = await this.bookings.listForMember(memberId, {
       status: status as BookingStatus | undefined,
       upcoming: status === 'confirmed' ? 'true' : undefined, // "sắp tới" = đã xác nhận và lớp chưa diễn ra
-      page: 1, limit: 20,
+      page: 1, limit: 100,
     });
     return {
       total: r.total,
-      items: r.items.map((b) => ({
+      items: r.items.filter((b) => inRange(b.class.startTime, q)).slice(0, 20).map((b) => ({
         status: b.status, classTitle: b.class.title, classStart: fmtVN(b.class.startTime), classEnd: fmtVN(b.class.endTime),
         classStatus: b.class.status, bookedAt: fmtVN(b.createdAt),
         cancelledAt: b.cancelledAt ? fmtVN(b.cancelledAt) : null,
@@ -104,14 +111,14 @@ export class ChatbotReadService {
     };
   }
 
-  async checkins(memberId: string, limit = 10) {
+  async checkins(memberId: string, q: InternalCheckinsQuery) {
     await this.assertActiveMember(memberId);
     const rows = await this.ds.getRepository(CheckIn).createQueryBuilder('ci')
       .innerJoinAndSelect('ci.booking', 'b').innerJoinAndSelect('b.gymClass', 'c')
       .where('b.memberId = :memberId', { memberId })
-      .orderBy('ci.checkedInAt', 'DESC').take(limit).getMany();
+      .orderBy('ci.checkedInAt', 'DESC').take(100).getMany();
     return {
-      items: rows.map((ci) => ({
+      items: rows.filter((ci) => inRange(ci.booking.gymClass.startTime, q)).slice(0, q.limit ?? 10).map((ci) => ({
         classTitle: ci.booking.gymClass.title, classStart: fmtVN(ci.booking.gymClass.startTime),
         checkedInAt: fmtVN(ci.checkedInAt), method: ci.method,
       })),

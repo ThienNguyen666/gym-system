@@ -36,7 +36,7 @@ def chat(body: ChatIn):
     except orchestrator.LLMUnavailable as e:
         log.warning("LLM không khả dụng: %s", e)
         raise HTTPException(status_code=503, detail="Dịch vụ LLM không khả dụng")
-    return {"reply": res.reply, "tools_used": res.tools_used}
+    return {"reply": res.reply, "tools_used": res.tool_calls}
     
 @app.get("/health")
 def health():

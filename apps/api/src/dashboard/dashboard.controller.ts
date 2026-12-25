@@ -11,5 +11,5 @@ import { DashboardService } from './dashboard.service';
 export class DashboardController {
   constructor(private svc: DashboardService) {}
 
-  @Get() get(@Query() q: DashboardQuery) { return this.svc.get(q); }
+  @Get(['', 'summary']) get(@Query() q: DashboardQuery) { return this.svc.get(q); }
 }

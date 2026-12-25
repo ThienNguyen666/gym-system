@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '../common/decorators';
 import { CurrentUser, Public } from '../common/decorators';
-import { ChangePasswordDto, LoginDto, RefreshDto } from './auth.dto';
+import { ChangePasswordDto, ForgotPasswordDto, LoginDto, RefreshDto, ResetPasswordDto } from './auth.dto';
 import { AuthService } from './auth.service';
 
 @ApiTags('Auth')
@@ -19,6 +19,12 @@ export class AuthController {
 
   @Public() @Post('logout') @HttpCode(204)
   logout(@Body() d: RefreshDto) { return this.auth.logout(d.refreshToken); }
+
+  @Public() @Post('forgot-password') @HttpCode(204)
+  forgot(@Body() d: ForgotPasswordDto) { return this.auth.forgotPassword(d.email); }
+
+  @Public() @Post('reset-password') @HttpCode(204)
+  reset(@Body() d: ResetPasswordDto) { return this.auth.resetPassword(d.token, d.newPassword); }
 
   @Post('change-password') @HttpCode(204)
   changePassword(@CurrentUser() u: AuthUser, @Body() d: ChangePasswordDto) {

@@ -4,6 +4,7 @@ import { fmtVN, toVN } from '../common/date';
 import type { AuthUser } from '../common/decorators';
 import { ruleError } from '../common/errors';
 import { releasePackageHold } from '../common/holds';
+import { BookingsService } from '../bookings/bookings.service';
 import { Booking } from '../entities/booking.entity';
 import { CheckIn } from '../entities/check-in.entity';
 import { BookingStatus, ClassStatus, NotificationType, Role, UserStatus, WaitlistStatus } from '../entities/enums';
@@ -19,7 +20,7 @@ import { CreateClassDto, ListClassesQuery, UpdateClassDto } from './classes.dto'
 
 @Injectable()
 export class ClassesService {
-  constructor(private ds: DataSource, private noshow: NoshowService, private settings: SettingsService) {}
+  constructor(private ds: DataSource, private noshow: NoshowService, private settings: SettingsService, private bookings: BookingsService) {}
 
   /** UC-04: lịch lớp. Quản lý thấy mọi trạng thái, vai trò khác chỉ thấy lớp đang lên lịch */
   async list(q: ListClassesQuery, me: AuthUser) {
@@ -52,8 +53,9 @@ export class ClassesService {
   }
 
   /** UC-20 (sửa) và UC-21 (phân công): khóa dòng lớp trước, rồi khóa HLV */
-  update(id: string, d: UpdateClassDto) {
-    return this.ds.transaction(async (m) => {
+  async update(id: string, d: UpdateClassDto) {
+    let promotedIds: string[] = [];
+    const view = await this.ds.transaction(async (m) => {
       const c = await m.findOne(GymClass, { where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!c) throw new NotFoundException('Không tìm thấy lớp');
       if (c.status !== ClassStatus.SCHEDULED) throw new ConflictException('Lớp đã bị hủy hoặc đã hoàn thành');
@@ -86,8 +88,15 @@ export class ClassesService {
           });
         }
       }
+      // BR5: tăng sức chứa cũng mở chỗ trống => đôn người chờ trước khi người khác kịp đặt
+      if (capacity > c.capacity) {
+        const updated = await m.findOneByOrFail(GymClass, { id });
+        promotedIds = await this.bookings.promoteWaitlist(m, updated, capacity - c.confirmedCount);
+      }
       return this.getView(m, id);
     });
+    promotedIds.forEach((bookingId) => this.noshow.onBookingCreated(bookingId));
+    return view;
   }
 
   /**

@@ -9,6 +9,7 @@ import { BookingStatus, CheckInMethod, Role } from '../entities/enums';
 import { GymClass } from '../entities/gym-class.entity';
 import { MemberPackage } from '../entities/member-package.entity';
 import { User } from '../entities/user.entity';
+import { NoshowService } from '../noshow/noshow.service';
 import { SchedulerService } from '../scheduler/scheduler.service';
 import { SettingsService } from '../settings/settings.service';
 
@@ -21,7 +22,7 @@ export interface CheckInResult {
 @Injectable()
 export class CheckinService {
   private readonly log = new Logger(CheckinService.name);
-  constructor(private ds: DataSource, private settings: SettingsService, private scheduler: SchedulerService) {}
+  constructor(private ds: DataSource, private settings: SettingsService, private scheduler: SchedulerService, private noshow: NoshowService) {}
 
   /** UC-14: check-in bằng mã QR. payload phải đúng là mã QR của chính lượt đặt này */
   qr(bookingId: string, payload: string, me: AuthUser) {
@@ -49,6 +50,7 @@ export class CheckinService {
       await this.scheduler.refreshMemberPackages(res.member.id)
         .catch((e) => this.log.error(`refreshMemberPackages: ${e?.message}`));
     }
+    this.noshow.rescoreMember(res.member.id); // lịch sử check-in đổi => điểm rủi ro đổi
     return res;
   }
 

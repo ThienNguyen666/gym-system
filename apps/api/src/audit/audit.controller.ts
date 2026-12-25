@@ -7,7 +7,7 @@ import { AuditService } from './audit.service';
 
 @ApiTags('Audit') @ApiBearerAuth()
 @Roles(Role.ADMIN)
-@Controller('audit')
+@Controller(['audit', 'audit-logs'])
 export class AuditController {
   constructor(private svc: AuditService) {}
 

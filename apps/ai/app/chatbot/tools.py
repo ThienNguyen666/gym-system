@@ -28,23 +28,27 @@ def _schema(name: str, description: str, properties: dict | None = None) -> dict
 
 
 TOOL_SCHEMAS: list[dict] = [
-    _schema("get_my_active_packages",
+    _schema("get_my_packages",
             "Lấy gói tập hiện tại (active) và gói nối tiếp/chưa thanh toán (pending) của hội viên đang trò chuyện: "
             "tên gói, loại (duration = theo thời hạn, sessions = theo số buổi), ngày bắt đầu/kết thúc, "
             "số buổi còn lại và số buổi đang giữ chỗ."),
-    _schema("get_available_classes",
+    _schema("get_class_schedule",
             "Tra cứu lịch các lớp học SẮP diễn ra còn mở, kèm giờ (giờ Việt Nam), huấn luyện viên và số chỗ trống. "
-            "Dùng date_from/date_to (YYYY-MM-DD, giờ Việt Nam) khi hội viên hỏi hôm nay/ngày mai/tuần này; "
+            "Dùng from_date/to_date (YYYY-MM-DD, giờ Việt Nam) khi hội viên hỏi hôm nay/ngày mai/tuần này; "
             "bỏ trống thì lấy 7 ngày tới.",
-            {"date_from": {"type": "string", "description": "Ngày bắt đầu, YYYY-MM-DD"},
-             "date_to": {"type": "string", "description": "Ngày kết thúc (gồm cả ngày này), YYYY-MM-DD"}}),
+            {"from_date": {"type": "string", "description": "Ngày bắt đầu, YYYY-MM-DD"},
+             "to_date": {"type": "string", "description": "Ngày kết thúc (gồm cả ngày này), YYYY-MM-DD"}}),
     _schema("get_my_bookings",
             "Lấy lượt đặt lớp của hội viên. status: confirmed = sắp tới, completed = đã hoàn thành, "
             "no_show = vắng mặt, cancelled = đã hủy, waiting = đang trong danh sách chờ. Bỏ trống = lịch sử gần đây.",
-            {"status": {"type": "string", "enum": BOOKING_STATUSES}}),
-    _schema("get_my_checkin_history",
+            {"status": {"type": "string", "enum": BOOKING_STATUSES},
+             "from_date": {"type": "string", "description": "Lớp học từ ngày, YYYY-MM-DD"},
+             "to_date": {"type": "string", "description": "Lớp học đến hết ngày, YYYY-MM-DD"}}),
+    _schema("get_my_checkins",
             "Lấy lịch sử check-in/điểm danh của hội viên (tên lớp, giờ học, thời điểm check-in, phương thức qr/manual).",
-            {"limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Số bản ghi mới nhất, mặc định 10"}}),
+            {"from_date": {"type": "string", "description": "Lớp học từ ngày, YYYY-MM-DD"},
+             "to_date": {"type": "string", "description": "Lớp học đến hết ngày, YYYY-MM-DD"},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Số bản ghi mới nhất, mặc định 10"}}),
 ]
 
 
@@ -52,9 +56,9 @@ def _no_args(_: Mapping) -> dict:
     return {}
 
 
-def _classes_args(a: Mapping) -> dict:
+def _date_args(a: Mapping) -> dict:
     out = {}
-    for src, dst in (("date_from", "dateFrom"), ("date_to", "dateTo")):
+    for src, dst in (("from_date", "dateFrom"), ("to_date", "dateTo")):
         v = a.get(src)
         if isinstance(v, str) and DATE_RE.match(v):
             out[dst] = v
@@ -63,14 +67,15 @@ def _classes_args(a: Mapping) -> dict:
 
 def _bookings_args(a: Mapping) -> dict:
     v = a.get("status")
-    return {"status": v} if v in BOOKING_STATUSES else {}
+    return {**_date_args(a), **({"status": v} if v in BOOKING_STATUSES else {})}
 
 
 def _checkin_args(a: Mapping) -> dict:
     v = a.get("limit")
+    out = _date_args(a)
     if isinstance(v, int) and not isinstance(v, bool):
-        return {"limit": max(1, min(20, v))}
-    return {}
+        out["limit"] = max(1, min(20, v))
+    return out
 
 
 @dataclass(frozen=True)
@@ -80,10 +85,10 @@ class _Tool:
 
 
 _TOOLS: dict[str, _Tool] = {
-    "get_my_active_packages": _Tool("packages", _no_args),
-    "get_available_classes": _Tool("classes", _classes_args),
+    "get_my_packages": _Tool("packages", _no_args),
+    "get_class_schedule": _Tool("classes", _date_args),
     "get_my_bookings": _Tool("bookings", _bookings_args),
-    "get_my_checkin_history": _Tool("checkins", _checkin_args),
+    "get_my_checkins": _Tool("checkins", _checkin_args),
 }
 
 

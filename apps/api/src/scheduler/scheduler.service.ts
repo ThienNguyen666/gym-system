@@ -31,6 +31,12 @@ export class SchedulerService {
     try { await this.runNow(); } catch (e: any) { this.log.error(`Scheduler tick lỗi: ${e?.message}`); }
   }
 
+  /** Batch hằng đêm: chấm lại mọi lượt đặt sắp diễn ra (FR-32). 02:00 giờ Việt Nam */
+  @Cron('0 2 * * *', { timeZone: 'Asia/Ho_Chi_Minh' })
+  async nightlyScoring() {
+    try { await this.noshow.batchScore(); } catch (e: any) { this.log.warn(`nightlyScoring: ${e?.message}`); }
+  }
+
   /** Chạy ngay (cron và POST /scheduler/run dùng chung); các lượt chạy nối đuôi nhau */
   runNow() {
     const p = this.chain.then(() => this.runOnce());
@@ -185,7 +191,7 @@ export class SchedulerService {
            OR (mp.sessions_remaining IS NOT NULL AND mp.sessions_remaining BETWEEN 1 AND $3::int))
          AND NOT EXISTS (SELECT 1 FROM "Notifications" n
                          WHERE n.user_id = mp.member_id AND n.type = 'package_expiring'
-                           AND n.created_at >= mp.start_date::timestamptz)`,
+                           AND n.created_at >= (mp.start_date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'))`,
       [today, addDays(today, EXPIRING_DAYS), EXPIRING_SESSIONS]);
     for (const r of rows) {
       await notify(this.ds.manager, {

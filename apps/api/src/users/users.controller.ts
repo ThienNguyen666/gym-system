@@ -11,6 +11,7 @@ class CreateManagerDto {
   @IsString() fullName: string;
   @IsString() @MinLength(8) password: string;
 }
+class SetRoleDto { @IsEnum(Role) role: Role }
 class SetStatusDto { @IsEnum(UserStatus) status: UserStatus }
 
 @ApiTags('Users') @ApiBearerAuth()
@@ -30,6 +31,11 @@ export class UsersController {
     return this.svc.list(role, status);
   }
   
+  @Patch(':id/role')
+  setRole(@Param('id', ParseUUIDPipe) id: string, @Body() d: SetRoleDto, @CurrentUser() me: AuthUser) {
+    return this.svc.setRole(id, d.role, me.id);
+  }
+
   @Patch(':id/status')
   setStatus(@Param('id', ParseUUIDPipe) id: string, @Body() d: SetStatusDto, @CurrentUser() me: AuthUser) {
     return this.svc.setStatus(id, d.status, me.id);

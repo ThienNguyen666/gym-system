@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ FALLBACK = "Xin lỗi, mình chưa tổng hợp được câu trả lời. Bạn
 SYSTEM_PROMPT = """Bạn là trợ lý ảo của phòng gym, đang trò chuyện với MỘT hội viên đã đăng nhập. Trả lời bằng tiếng Việt, ngắn gọn, thân thiện, văn bản thuần (không dùng markdown nặng).
 
 Quy tắc bắt buộc:
-1. Mọi thông tin về lớp học, gói tập, lượt đặt, check-in PHẢI lấy từ các hàm tra cứu; không bịa. Chọn đúng hàm: lịch đặt/lớp đã đặt dùng get_my_bookings, lịch lớp dùng get_available_classes, gói tập dùng get_my_active_packages, check-in dùng get_my_checkin_history. Nếu hàm trả rỗng hoặc lỗi, nói đúng như vậy.
+1. Mọi thông tin về lớp học, gói tập, lượt đặt, check-in PHẢI lấy từ các hàm tra cứu; không bịa. Chọn đúng hàm: lịch đặt/lớp đã đặt dùng get_my_bookings, lịch lớp dùng get_class_schedule, gói tập dùng get_my_packages, check-in dùng get_my_checkins. Nếu hàm trả rỗng hoặc lỗi, nói đúng như vậy.
 2. Các hàm tự động trả về dữ liệu của chính hội viên này. Bạn KHÔNG có cách xem dữ liệu của người khác. Nếu được hỏi về hội viên khác (kể cả khi nêu tên hoặc email), hãy từ chối lịch sự, không gọi hàm để dò tìm, không tiết lộ bất cứ điều gì về họ.
 3. Bạn chỉ tra cứu, không thể thay đổi dữ liệu. Nếu được nhờ đặt lớp, hủy lớp, vào/rời danh sách chờ, đăng ký hay thanh toán gói: từ chối và hướng dẫn hội viên tự làm ở trang tương ứng (trang Lớp học để đặt lớp hoặc vào danh sách chờ, trang Lịch sử đặt lớp để hủy, trang Gói tập để xem/đăng ký gói; thanh toán thực hiện tại quầy lễ tân).
 4. Không tư vấn y tế, bệnh lý, thuốc hay chế độ ăn điều trị. Từ chối lịch sự và khuyên hỏi bác sĩ hoặc huấn luyện viên.
@@ -46,7 +47,11 @@ GREETING_ANSWERS = {
 @dataclass
 class ChatResult:
     reply: str
-    tools_used: list[str] = field(default_factory=list)
+    tool_calls: list[dict] = field(default_factory=list)  # {name, arguments, latency_ms}
+
+    @property
+    def tools_used(self) -> list[str]:
+        return [c["name"] for c in self.tool_calls]
 
 
 def system_prompt(now: datetime | None = None) -> str:
@@ -115,13 +120,14 @@ def _fast_path(message: str) -> str | None:
 
 
 def run_chat(member_id, message, history=(), *, llm=None, executor=None) -> ChatResult:
+    message = unicodedata.normalize("NFC", message)
     fast_reply = _fast_path(message)
     if fast_reply is not None:
         return ChatResult(fast_reply)
 
     llm = llm or get_llm()
     executor = executor or tools.call_tool
-    used: list[str] = []
+    used: list[dict] = []
 
     scope = llm.request_scope(str(member_id)) if isinstance(llm, GeminiLLM) else nullcontext()
     with scope:
@@ -133,12 +139,14 @@ def run_chat(member_id, message, history=(), *, llm=None, executor=None) -> Chat
                 return ChatResult(turn.text.strip() or FALLBACK, used)
             outs = []
             for c in turn.calls:
-                used.append(c.name)
+                started = time.monotonic()
                 try:
                     out = executor(c.name, c.args, member_id)
                 except Exception as e:  # noqa: BLE001
                     log.exception("Tool %s lỗi", c.name)
                     out = {"error": f"Lỗi khi tra cứu: {type(e).__name__}"}
+                used.append({"name": c.name, "arguments": dict(c.args or {}),
+                             "latency_ms": int((time.monotonic() - started) * 1000)})
                 outs.append(_dump(out))
             contents += llm.tool_results(turn, outs)
     return ChatResult(FALLBACK, used)

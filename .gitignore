@@ -7,3 +7,6 @@ __pycache__/
 .idea/
 .vscode/*
 !.vscode/extensions.json
+# build / test artifacts
+*.tsbuildinfo
+.pytest-tmp/
